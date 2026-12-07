@@ -1,9 +1,14 @@
 #!/usr/bin/env bash
 # Altare 非 root 应用：在用户空间装 TG-Persona 的 CF 环境（Chrome / Xvfb / 中文字体）
-# v2：不再依赖 apt（v1 的 apt 下载在 Altare 上没跑通），改用 Python 解析 Debian/Ubuntu
+# v3：不再依赖 apt（v1 的 apt 下载在 Altare 上没跑通），改用 Python 解析 Debian/Ubuntu
 #      软件源的 Packages.xz，自己算依赖闭包、下载 .deb、解压到用户目录。
 #      Chrome / Xvfb / fc-list 用 wrapper 脚本启动，只给它们自己加 LD_LIBRARY_PATH，
 #      不污染面板进程。
+# v3（2026-12-07）：修两处。①字体：fc-list/fc-cache 不再盲目建 wrapper，
+#      先解析出真正可用的二进制（用户目录优先、其次 /usr/bin、/usr/local/bin），
+#      系统版直接软链——v2 的 wrapper 指向没解出来的二进制，反而遮住了系统版。
+#      ②Xvfb wrapper 同时把 xvfb-root/usr/bin 加进 PATH，X server 才能找到
+#      xkbcomp 编译键盘映射（v2 冒烟测试报 Failed to activate virtual core keyboard）。
 #
 # 用法：Altare 安装命令：
 #   pip install -r requirements-base.txt && bash scripts/altare-user-env.sh
@@ -341,8 +346,26 @@ for W in Regular Bold; do
 done
 # fontconfig 本体 + 库（fc-list / fc-cache），解到 $LIB_DIR
 deb_install "$LIB_DIR" fontconfig libfontconfig1
-make_wrapper "$VENV_BIN/fc-list" "$LIB_DIR/usr/bin/fc-list" "$LIB_PATHS"
-make_wrapper "$VENV_BIN/fc-cache" "$LIB_DIR/usr/bin/fc-cache" "$LIB_PATHS"
+# 找真正可用的 fc-list/fc-cache：优先用户目录，其次系统路径。
+# 注意不能直接用 PATH 查找：.venv/bin 里可能躺着上个版本建的 wrapper（指向
+# 不存在的二进制），会遮住系统版。系统版不需要 wrapper，直接软链即可。
+rm -f "$VENV_BIN/fc-list" "$VENV_BIN/fc-cache"
+FC_LIST_REAL=""; FC_CACHE_REAL=""
+[ -x "$LIB_DIR/usr/bin/fc-list" ] && FC_LIST_REAL="$LIB_DIR/usr/bin/fc-list"
+[ -x "$LIB_DIR/usr/bin/fc-cache" ] && FC_CACHE_REAL="$LIB_DIR/usr/bin/fc-cache"
+[ -z "$FC_LIST_REAL" ] && [ -x /usr/bin/fc-list ] && FC_LIST_REAL="/usr/bin/fc-list"
+[ -z "$FC_CACHE_REAL" ] && [ -x /usr/bin/fc-cache ] && FC_CACHE_REAL="/usr/bin/fc-cache"
+[ -z "$FC_LIST_REAL" ] && [ -x /usr/local/bin/fc-list ] && FC_LIST_REAL="/usr/local/bin/fc-list"
+[ -z "$FC_CACHE_REAL" ] && [ -x /usr/local/bin/fc-cache ] && FC_CACHE_REAL="/usr/local/bin/fc-cache"
+case "$FC_LIST_REAL" in
+  "$LIB_DIR"/*) make_wrapper "$VENV_BIN/fc-list" "$FC_LIST_REAL" "$LIB_PATHS" ;;
+  /*) ln -sf "$FC_LIST_REAL" "$VENV_BIN/fc-list" ;;
+esac
+case "$FC_CACHE_REAL" in
+  "$LIB_DIR"/*) make_wrapper "$VENV_BIN/fc-cache" "$FC_CACHE_REAL" "$LIB_PATHS" ;;
+  /*) ln -sf "$FC_CACHE_REAL" "$VENV_BIN/fc-cache" ;;
+esac
+log "fc-list 用：${FC_LIST_REAL:-无}；fc-cache 用：${FC_CACHE_REAL:-无}"
 # 专属 fonts.conf：只认用户字体目录 + 系统字体目录（FONTCONFIG_FILE 指向它）
 cat > "$TOOLS_DIR/fonts.conf" <<EOF
 <?xml version="1.0"?>
@@ -370,7 +393,15 @@ else
   deb_install "$XVFB_ROOT" xvfb xserver-common xkb-data x11-xkb-utils libxfont2 libxkbfile1
 fi
 if [ -x "$XVFB_ROOT/usr/bin/Xvfb" ]; then
-  make_wrapper "$VENV_BIN/Xvfb" "$XVFB_ROOT/usr/bin/Xvfb" "$XVFB_ROOT/usr/lib/$LIB_TRIPLET:$LIB_PATHS"
+  # wrapper：给 Xvfb 自己加库路径，并把 xvfb-root/usr/bin 放进 PATH，
+  # 这样 X server 才能找到 xkbcomp 编译键盘映射（否则报 Failed to activate virtual core keyboard）。
+  cat > "$VENV_BIN/Xvfb" <<EOF
+#!/bin/sh
+export PATH="$XVFB_ROOT/usr/bin:\$PATH"
+export LD_LIBRARY_PATH="$XVFB_ROOT/usr/lib/$LIB_TRIPLET:$LIB_PATHS\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
+exec "$XVFB_ROOT/usr/bin/Xvfb" "\$@"
+EOF
+  chmod +x "$VENV_BIN/Xvfb"
   ln -sf "$VENV_BIN/Xvfb" "$BIN_DIR/Xvfb" 2>/dev/null || true
   log "Xvfb 已放到 $VENV_BIN/Xvfb（PATH 内：$(command -v Xvfb || echo 未找到)）"
   # 冒烟测试：起一个 Xvfb 看看能不能活 3 秒（键盘数据缺失会在这里暴露）
@@ -380,7 +411,7 @@ if [ -x "$XVFB_ROOT/usr/bin/Xvfb" ]; then
   timeout 6 "$VENV_BIN/Xvfb" :99 -screen 0 800x600x24 -nolisten tcp $XKB_ARGS >/tmp/xvfb-smoke.log 2>&1 &
   SMOKE_PID=$!
   sleep 3
-  if kill -0 $SMOKE_PID 2>/dev/null; then log "Xvfb 冒烟测试：能启动"; kill $SMOKE_PID 2>/dev/null; else log "Xvfb 冒烟测试：启动失败：$(tail -3 /tmp/xvfb-smoke.log 2>/dev/null | tr '\n' ' ')"; fi
+  if kill -0 $SMOKE_PID 2>/dev/null; then log "Xvfb 冒烟测试：能启动"; kill $SMOKE_PID 2>/dev/null; else log "Xvfb 冒烟测试：启动失败：$(tail -6 /tmp/xvfb-smoke.log 2>/dev/null | tr '\n' ' ')"; fi
   wait 2>/dev/null || true
 else
   log "Xvfb 二进制没解出来"
