@@ -1572,6 +1572,27 @@ def xvfb_bin():
     return shutil.which("Xvfb") or ""
 
 
+def _xvfb_lib_paths():
+    """Xvfb wrapper 给 X server 加的库路径（xvfb-root + user-libs）。
+    面板进程本身没有这些，跑 xkbcomp 自测时要自己补上，否则必报缺库。"""
+    paths = []
+    xkbdir = str(os.environ.get("TG_XVFB_XKBDIR") or "").strip()
+    if xkbdir:
+        # xkbdir = <xvfb-root>/usr/share/X11/xkb
+        root = xkbdir
+        for _ in range(4):
+            root = os.path.dirname(root)
+        paths.append(os.path.join(root, "usr", "lib", "x86_64-linux-gnu"))
+    home = os.path.expanduser("~")
+    for p in (
+        os.path.join(home, "user-libs", "usr", "lib", "x86_64-linux-gnu"),
+        os.path.join(home, "user-libs", "lib", "x86_64-linux-gnu"),
+        os.path.join(home, "user-libs", "usr", "lib"),
+    ):
+        paths.append(p)
+    return paths
+
+
 def _ensure_xkbcomp_shim(log=None):
     """Altare 用户空间部署：打过补丁的 Xvfb 到 /tmp/x/xkbcomp 找 xkbcomp，
     但 /tmp 未必随构建保留到运行期；启动 Xvfb 前若缺失就从用户目录拷一份。
@@ -1599,16 +1620,35 @@ def _ensure_xkbcomp_shim(log=None):
             os.chmod(shim, 0o755)
             if log is not None:
                 log("xkbcomp 垫片已补：%s -> /tmp/x/xkbcomp" % src)
-        # 垫片在位还要能跑：无参跑一次会报 No input file（说明加载成功）；
-        # 缺库会在 stderr 报 error while loading shared libraries。
+        # 实测：按 Xvfb wrapper 的库路径跑 xkbcomp。面板进程本身没有这条
+        # LD_LIBRARY_PATH，直接跑必报缺 libxkbfile，那是自测环境问题，
+        # 不是 xkbcomp 本身坏了。先看能不能加载，再真编一次标准键盘映射。
         try:
             import subprocess as _sp
 
-            r = _sp.run([shim], capture_output=True, timeout=5)
+            libp = ":".join(_xvfb_lib_paths())
+            env = dict(os.environ)
+            env["LD_LIBRARY_PATH"] = libp + ((":" + env["LD_LIBRARY_PATH"]) if env.get("LD_LIBRARY_PATH") else "")
+            r = _sp.run([shim], capture_output=True, timeout=5, env=env)
             out = (r.stdout + r.stderr).decode("utf-8", "replace")
-            if "No input file" not in out and "error while loading" in out:
+            if "No input file" not in out:
                 if log is not None:
-                    log("xkbcomp 垫片跑不起来（%s）：%s" % (shim, out[:200]))
+                    log("xkbcomp 垫片跑不起来（%s）：%s" % (shim, out[:200] or "无输出"))
+            else:
+                xkbdir = str(os.environ.get("TG_XVFB_XKBDIR") or "").strip()
+                keymap = os.path.join(xkbdir, "keymap", "xfree86") if xkbdir else ""
+                if keymap and os.path.exists(keymap):
+                    out_path = "/tmp/xkb-test.xkm"
+                    try:
+                        os.unlink(out_path)
+                    except OSError:
+                        pass
+                    r2 = _sp.run([shim, "-xkbdir", xkbdir, "-w", "1", "-xkm", out_path, keymap],
+                                 capture_output=True, timeout=10, env=env)
+                    out2 = (r2.stdout + r2.stderr).decode("utf-8", "replace")
+                    if r2.returncode != 0 or not os.path.exists(out_path):
+                        if log is not None:
+                            log("xkbcomp 编键盘映射失败：%s" % ((out2.strip() or "无输出")[:300]))
         except Exception as error:  # noqa: BLE001
             if log is not None:
                 log("xkbcomp 垫片跑不起来（%s）：%s" % (shim, type(error).__name__))
@@ -1641,7 +1681,10 @@ def ensure_display(width=1366, height=900, log=None):
         import subprocess
         import tempfile
 
-        cmd = [xvfb, display, "-screen", "0", "%dx%dx24" % (width, height), "-nolisten", "tcp"]
+        # 不加 -nolisten tcp：非 root 的 X server 建不了 /tmp/.X11-unix，
+        # unix socket 大概率不存在，Chrome 要靠 TCP（:99 → 127.0.0.1:6099）
+        # 才能连上显示；只监听本容器，不对外暴露。
+        cmd = [xvfb, display, "-screen", "0", "%dx%dx24" % (width, height)]
         xkbdir = str(os.environ.get("TG_XVFB_XKBDIR") or "").strip()
         if xkbdir:
             # 用户空间部署：键盘数据文件不在 /usr/share/X11/xkb，显式指路。
@@ -1659,14 +1702,19 @@ def ensure_display(width=1366, height=900, log=None):
                 err_file.close()
             except Exception:  # noqa: BLE001
                 pass
-            tail = ""
+            data = ""
             try:
                 with open(err_path, "rb") as f:
-                    tail = f.read()[-2000:].decode("utf-8", "replace").strip()
+                    data = f.read().decode("utf-8", "replace").strip()
             except Exception:  # noqa: BLE001
                 pass
             if log is not None:
-                log("Xvfb 启动失败（%s），本次改走无头：%s" % (xvfb, tail[:800] if tail else "无输出"))
+                # xkbcomp 自己的报错常在日志前半段，只看尾巴会漏掉。
+                if len(data) <= 1500:
+                    shown = data if data else "无输出"
+                else:
+                    shown = "头：" + data[:900] + " ｜ 尾：" + data[-600:]
+                log("Xvfb 启动失败（%s），本次改走无头：%s" % (xvfb, shown))
             _stop_display()
             return ""
         os.environ["DISPLAY"] = display
