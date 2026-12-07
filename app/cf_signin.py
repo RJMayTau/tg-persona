@@ -2469,20 +2469,29 @@ async def _wait_clearance(page, log, timeout=75):
 
 async def _verify_area_debug(page):
     """Turnstile 30 秒没出现时，记一笔验证区里到底有什么（iframe/img/turnstile），
-    免得下次只能猜是检测漏了还是控件根本没加载。"""
+    免得下次只能猜是检测漏了还是控件根本没加载。v12 再加验证卡片 HTML、
+    页面脚本地址和疑似渲染容器的名字，好定位 render 为什么没触发。"""
     try:
         return await page.evaluate(
             """() => {
               const out = [];
-              out.push('turnstile=' + (typeof window.turnstile !== 'undefined' ? 'yes' : 'no'));
-              const frames = Array.from(document.querySelectorAll('iframe')).slice(0, 6)
-                .map(f => (f.src || '').slice(0, 90));
-              out.push('iframes=' + JSON.stringify(frames));
-              const imgs = Array.from(document.querySelectorAll('img')).slice(0, 8)
-                .map(im => ((im.src || '').slice(0, 90) + (im.complete && im.naturalWidth > 0 ? '' : ' [破图]')));
-              out.push('imgs=' + JSON.stringify(imgs));
-              const cf = document.querySelector('.cf-turnstile');
-              out.push('cf-turnstile=' + (cf ? cf.outerHTML.slice(0, 200) : 'none'));
+              const safe = (fn, label) => { try { out.push(fn()); } catch (e) { out.push(label + '=err'); } };
+              safe(() => 'turnstile=' + (typeof window.turnstile !== 'undefined' ? 'yes' : 'no'), 'turnstile');
+              safe(() => 'iframes=' + JSON.stringify(Array.from(document.querySelectorAll('iframe')).slice(0, 6).map(f => (f.src || '').slice(0, 90))), 'iframes');
+              safe(() => 'imgs=' + JSON.stringify(Array.from(document.querySelectorAll('img')).slice(0, 8).map(im => ((im.src || '').slice(0, 90) + (im.complete && im.naturalWidth > 0 ? '' : ' [破图]')))), 'imgs');
+              safe(() => { const cf = document.querySelector('.cf-turnstile'); return 'cf-turnstile=' + (cf ? cf.outerHTML.slice(0, 200) : 'none'); }, 'cf-turnstile');
+              safe(() => {
+                let card = null;
+                for (const el of document.querySelectorAll('body *')) {
+                  if (el.children.length === 0 && (el.textContent || '').includes('人机身份验证')) { card = el; break; }
+                }
+                if (!card) return 'card=none';
+                let c = card;
+                for (let i = 0; i < 3 && c.parentElement; i++) c = c.parentElement;
+                return 'card=' + c.outerHTML.slice(0, 500);
+              }, 'card');
+              safe(() => 'scripts=' + JSON.stringify(Array.from(document.querySelectorAll('script[src]')).slice(0, 6).map(s => (s.src || '').slice(0, 90))), 'scripts');
+              safe(() => 'named=' + JSON.stringify(Array.from(document.querySelectorAll('[id*="turnstile"], [class*="turnstile"], [id*="captcha"], [id*="verify"]')).slice(0, 4).map(e => (e.tagName + '#' + (e.id || '') + '.' + (typeof e.className === 'string' ? e.className : '')).slice(0, 80))), 'named');
               return out.join(' | ');
             }""")
     except Exception:  # noqa: BLE001
@@ -2535,7 +2544,7 @@ async def _wait_confirm_ready(page, target, log, timeout=45, click_after=40, min
                 % (min_none, "按钮可用" if need_button else "按自动签到继续"))
             dbg = await _verify_area_debug(page)
             if dbg:
-                log("验证区现状：%s" % str(dbg)[:600])
+                log("验证区现状：%s" % str(dbg)[:1200])
             return True
         if state == "fail" and detail and detail != last_note:
             last_note = detail
