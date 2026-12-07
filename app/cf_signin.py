@@ -1520,7 +1520,7 @@ def sweep_stale_chrome(log=None):
     return killed
 
 
-_DISPLAY = {"value": "", "proc": None, "size": (0, 0)}
+_DISPLAY = {"value": "", "proc": None, "size": (0, 0), "err_file": None}
 
 
 def _stop_display():
@@ -1534,7 +1534,13 @@ def _stop_display():
                 proc.kill()
             except Exception:  # noqa: BLE001
                 pass
-    _DISPLAY.update(value="", proc=None, size=(0, 0))
+    err_file = _DISPLAY.get("err_file")
+    if err_file is not None:
+        try:
+            err_file.close()
+        except Exception:  # noqa: BLE001
+            pass
+    _DISPLAY.update(value="", proc=None, size=(0, 0), err_file=None)
     if os.environ.get("DISPLAY") == ":99":
         os.environ.pop("DISPLAY", None)
 
@@ -1550,11 +1556,47 @@ def xvfb_bin():
     return shutil.which("Xvfb") or ""
 
 
-def ensure_display(width=1366, height=900):
+def _ensure_xkbcomp_shim(log=None):
+    """Altare 用户空间部署：打过补丁的 Xvfb 到 /tmp/x/xkbcomp 找 xkbcomp，
+    但 /tmp 未必随构建保留到运行期；启动 Xvfb 前若缺失就从用户目录拷一份。
+    其他部署没有这套用户目录文件时什么都不做。
+    """
+    shim = "/tmp/x/xkbcomp"
+    try:
+        if os.path.exists(shim) and os.access(shim, os.X_OK):
+            return
+        src = ""
+        xkbdir = str(os.environ.get("TG_XVFB_XKBDIR") or "").strip()
+        if xkbdir:
+            cand = os.path.join(os.path.dirname(os.path.dirname(xkbdir)), "usr", "bin", "xkbcomp")
+            if os.path.exists(cand):
+                src = cand
+        if not src:
+            cand = os.path.join(os.path.expanduser("~"), "xvfb-root", "usr", "bin", "xkbcomp")
+            if os.path.exists(cand):
+                src = cand
+        if not src:
+            if log is not None:
+                log("xkbcomp 垫片缺失（/tmp/x/xkbcomp 不在），也找不到用户目录的 xkbcomp")
+            return
+        os.makedirs("/tmp/x", exist_ok=True)
+        shutil.copyfile(src, shim)
+        os.chmod(shim, 0o755)
+        if log is not None:
+            log("xkbcomp 垫片已补：%s -> /tmp/x/xkbcomp" % src)
+    except Exception as error:  # noqa: BLE001
+        if log is not None:
+            log("补 xkbcomp 垫片失败：%s" % type(error).__name__)
+
+
+def ensure_display(width=1366, height=900, log=None):
     """尽量用 Xvfb 跑有头 Chromium：Turnstile 对无头环境更敏感。
 
     不同任务可能用不同屏幕尺寸；浏览器是串行的，尺寸变化时重启自己启动的 Xvfb，
     保证 window.screen 与任务预设一致，而不是一直沿用第一台任务的尺寸。
+
+    Xvfb 若启动即死（如键盘初始化失败），以前会照常返回 :99，浏览器随后才报
+    Missing X server；现在先验活，死了就留日志并返回 "" 改走无头。
     """
     width, height = max(200, int(width or 1366)), max(200, int(height or 900))
     if os.environ.get("DISPLAY"):
@@ -1565,23 +1607,42 @@ def ensure_display(width=1366, height=900):
     if not xvfb:
         return ""
     _stop_display()
+    _ensure_xkbcomp_shim(log)
     display = ":99"
     try:
         import subprocess
+        import tempfile
 
         cmd = [xvfb, display, "-screen", "0", "%dx%dx24" % (width, height), "-nolisten", "tcp"]
         xkbdir = str(os.environ.get("TG_XVFB_XKBDIR") or "").strip()
         if xkbdir:
             # 用户空间部署：键盘数据文件不在 /usr/share/X11/xkb，显式指路。
             cmd += ["-xkbdir", xkbdir]
+        err_path = os.path.join(tempfile.gettempdir(), "xvfb-last.log")
+        err_file = open(err_path, "w")
         proc = subprocess.Popen(
             cmd,
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stderr=err_file,
         )
         time.sleep(1.2)
+        if proc.poll() is not None:
+            try:
+                err_file.close()
+            except Exception:  # noqa: BLE001
+                pass
+            tail = ""
+            try:
+                with open(err_path, "rb") as f:
+                    tail = f.read()[-600:].decode("utf-8", "replace").strip()
+            except Exception:  # noqa: BLE001
+                pass
+            if log is not None:
+                log("Xvfb 启动失败（%s），本次改走无头：%s" % (xvfb, tail[:300] if tail else "无输出"))
+            _stop_display()
+            return ""
         os.environ["DISPLAY"] = display
-        _DISPLAY.update(value=display, proc=proc, size=(width, height))
+        _DISPLAY.update(value=display, proc=proc, size=(width, height), err_file=err_file)
         return display
     except Exception:
         _stop_display()
@@ -3633,7 +3694,7 @@ async def run_browser(url, target, proxy, log, shot_dir=None, state=None, refres
     timezone_name = str(timezone_name or "Asia/Shanghai")
     xs = max(200, int(round(profile["screen_width"] * profile["device_scale_factor"])))
     ys = max(200, int(round(profile["screen_height"] * profile["device_scale_factor"])))
-    display = ensure_display(xs, ys)
+    display = ensure_display(xs, ys, log)
     headless = not bool(display)
     proxy_cfg = _proxy_of(proxy)
     log("环境：%s，浏览器 %s" % ("有头 + Xvfb" if display else "无头（没有 Xvfb）",
