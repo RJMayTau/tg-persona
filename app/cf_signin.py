@@ -1523,6 +1523,21 @@ def sweep_stale_chrome(log=None):
 _DISPLAY = {"value": "", "proc": None, "size": (0, 0), "err_file": None}
 
 
+def _clean_x11_unix_dir():
+    """X server 要求 /tmp/.X11-unix 由 root 拥有；非 root 部署里它常是上次
+    Xvfb 自己建的（属主是应用用户），下次启动就会报 Owner should be set
+    to root。上一台 Xvfb 已停时删掉它，让新启动的自己重建。"""
+    import shutil as _shutil
+    import stat as _stat
+    d = "/tmp/.X11-unix"
+    try:
+        st = os.stat(d)
+        if _stat.S_ISDIR(st.st_mode) and st.st_uid != 0:
+            _shutil.rmtree(d, ignore_errors=True)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _stop_display():
     proc = _DISPLAY.get("proc")
     if proc is not None:
@@ -1543,6 +1558,7 @@ def _stop_display():
     _DISPLAY.update(value="", proc=None, size=(0, 0), err_file=None)
     if os.environ.get("DISPLAY") == ":99":
         os.environ.pop("DISPLAY", None)
+    _clean_x11_unix_dir()
 
 
 def xvfb_bin():
@@ -1563,27 +1579,39 @@ def _ensure_xkbcomp_shim(log=None):
     """
     shim = "/tmp/x/xkbcomp"
     try:
-        if os.path.exists(shim) and os.access(shim, os.X_OK):
-            return
-        src = ""
-        xkbdir = str(os.environ.get("TG_XVFB_XKBDIR") or "").strip()
-        if xkbdir:
-            cand = os.path.join(os.path.dirname(os.path.dirname(xkbdir)), "usr", "bin", "xkbcomp")
-            if os.path.exists(cand):
-                src = cand
-        if not src:
-            cand = os.path.join(os.path.expanduser("~"), "xvfb-root", "usr", "bin", "xkbcomp")
-            if os.path.exists(cand):
-                src = cand
-        if not src:
+        if not (os.path.exists(shim) and os.access(shim, os.X_OK)):
+            src = ""
+            xkbdir = str(os.environ.get("TG_XVFB_XKBDIR") or "").strip()
+            if xkbdir:
+                cand = os.path.join(os.path.dirname(os.path.dirname(xkbdir)), "usr", "bin", "xkbcomp")
+                if os.path.exists(cand):
+                    src = cand
+            if not src:
+                cand = os.path.join(os.path.expanduser("~"), "xvfb-root", "usr", "bin", "xkbcomp")
+                if os.path.exists(cand):
+                    src = cand
+            if not src:
+                if log is not None:
+                    log("xkbcomp 垫片缺失（/tmp/x/xkbcomp 不在），也找不到用户目录的 xkbcomp")
+                return
+            os.makedirs("/tmp/x", exist_ok=True)
+            shutil.copyfile(src, shim)
+            os.chmod(shim, 0o755)
             if log is not None:
-                log("xkbcomp 垫片缺失（/tmp/x/xkbcomp 不在），也找不到用户目录的 xkbcomp")
-            return
-        os.makedirs("/tmp/x", exist_ok=True)
-        shutil.copyfile(src, shim)
-        os.chmod(shim, 0o755)
-        if log is not None:
-            log("xkbcomp 垫片已补：%s -> /tmp/x/xkbcomp" % src)
+                log("xkbcomp 垫片已补：%s -> /tmp/x/xkbcomp" % src)
+        # 垫片在位还要能跑：无参跑一次会报 No input file（说明加载成功）；
+        # 缺库会在 stderr 报 error while loading shared libraries。
+        try:
+            import subprocess as _sp
+
+            r = _sp.run([shim], capture_output=True, timeout=5)
+            out = (r.stdout + r.stderr).decode("utf-8", "replace")
+            if "No input file" not in out and "error while loading" in out:
+                if log is not None:
+                    log("xkbcomp 垫片跑不起来（%s）：%s" % (shim, out[:200]))
+        except Exception as error:  # noqa: BLE001
+            if log is not None:
+                log("xkbcomp 垫片跑不起来（%s）：%s" % (shim, type(error).__name__))
     except Exception as error:  # noqa: BLE001
         if log is not None:
             log("补 xkbcomp 垫片失败：%s" % type(error).__name__)
@@ -1634,11 +1662,11 @@ def ensure_display(width=1366, height=900, log=None):
             tail = ""
             try:
                 with open(err_path, "rb") as f:
-                    tail = f.read()[-600:].decode("utf-8", "replace").strip()
+                    tail = f.read()[-2000:].decode("utf-8", "replace").strip()
             except Exception:  # noqa: BLE001
                 pass
             if log is not None:
-                log("Xvfb 启动失败（%s），本次改走无头：%s" % (xvfb, tail[:300] if tail else "无输出"))
+                log("Xvfb 启动失败（%s），本次改走无头：%s" % (xvfb, tail[:800] if tail else "无输出"))
             _stop_display()
             return ""
         os.environ["DISPLAY"] = display
