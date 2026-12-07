@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 # Altare 非 root 应用：在用户空间装 TG-Persona 的 CF 环境（Chrome / Xvfb / 中文字体）
-# v3：不再依赖 apt（v1 的 apt 下载在 Altare 上没跑通），改用 Python 解析 Debian/Ubuntu
+# v4：不再依赖 apt（v1 的 apt 下载在 Altare 上没跑通），改用 Python 解析 Debian/Ubuntu
 #      软件源的 Packages.xz，自己算依赖闭包、下载 .deb、解压到用户目录。
 #      Chrome / Xvfb / fc-list 用 wrapper 脚本启动，只给它们自己加 LD_LIBRARY_PATH，
 #      不污染面板进程。
-# v3（2026-12-07）：修两处。①字体：fc-list/fc-cache 不再盲目建 wrapper，
-#      先解析出真正可用的二进制（用户目录优先、其次 /usr/bin、/usr/local/bin），
-#      系统版直接软链——v2 的 wrapper 指向没解出来的二进制，反而遮住了系统版。
-#      ②Xvfb wrapper 同时把 xvfb-root/usr/bin 加进 PATH，X server 才能找到
-#      xkbcomp 编译键盘映射（v2 冒烟测试报 Failed to activate virtual core keyboard）。
+# v4（2026-12-07）：修两处。①字体：上游把 NotoSansCJKsc-* 改名成 NotoSansSC-*，
+#      v1–v3 下的其实是 14 字节的 404 页面；改用正确文件名，并校验字体魔数
+#      （OTTO/TTF/TTC 且 >1MB），不合格就删掉重下；download() 加 curl -f，
+#      404 不再存成假文件。②Xvfb：X server 写死了 /usr/bin/xkbcomp（编译进
+#      二进制的 XKB_BIN_DIR，PATH 没用；本地核对 bookworm 版 Xvfb 全文件只有
+#      一个 "/usr/bin" 出现），把它等长替换成 /tmp/x，xkbcomp 拷到 /tmp/x/xkbcomp。
 #
 # 用法：Altare 安装命令：
 #   pip install -r requirements-base.txt && bash scripts/altare-user-env.sh
@@ -68,9 +69,9 @@ done
 VENV_BIN="$(dirname "$PY")"
 log "python 用 $PY（$($PY --version 2>&1))"
 
-download() { # download <url> <dest>：curl 优先，urllib 兜底
+download() { # download <url> <dest>：curl 优先，urllib 兜底；curl 加 -f，404 不存成假文件
   if have curl; then
-    curl -L -s --retry 2 -o "$2" "$1" 2>/dev/null && [ -s "$2" ]
+    curl -f -L -s --retry 2 -o "$2" "$1" 2>/dev/null && [ -s "$2" ]
   else
     "$PY" -c "import urllib.request,sys; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])" "$1" "$2" 2>/dev/null && [ -s "$2" ]
   fi
@@ -336,13 +337,23 @@ log "Chrome wrapper：$BIN_DIR/google-chrome -> $("$BIN_DIR/google-chrome" --ver
 
 # ---------- 4. 中文字体：Noto Sans CJK SC + fontconfig（用户目录）----------
 log "== 4. 装中文字体到 $FONT_DIR"
+valid_font() { # valid_font <file>：OTF(OTTO)/TTF(00010000)/TTC(ttcf) 且 >1MB
+  [ -s "$1" ] || return 1
+  SZ="$(stat -c %s "$1" 2>/dev/null || stat -f %z "$1" 2>/dev/null || echo 0)"
+  [ "$SZ" -gt 1000000 ] || return 1
+  case "$(head -c 4 "$1" | od -An -tx1 | tr -d ' \n')" in
+    4f54544f|00010000|74746366) return 0 ;;
+    *) return 1 ;;
+  esac
+}
 for W in Regular Bold; do
-  F="NotoSansCJKsc-$W.otf"
-  if [ -s "$FONT_DIR/$F" ]; then log "$F 已存在"; continue; fi
-  URL1="https://github.com/notofonts/noto-cjk/raw/main/Sans/SubsetOTF/SC/$F"
-  URL2="https://raw.githubusercontent.com/notofonts/noto-cjk/main/Sans/SubsetOTF/SC/$F"
+  F="NotoSansSC-$W.otf"
+  if valid_font "$FONT_DIR/$F"; then log "$F 已存在（$(du -h "$FONT_DIR/$F" | cut -f1)）"; continue; fi
+  rm -f "$FONT_DIR/$F" "$FONT_DIR/NotoSansCJKsc-$W.otf"  # 清掉 v1–v3 存的 404 假文件（旧名）
+  URL1="https://raw.githubusercontent.com/notofonts/noto-cjk/main/Sans/SubsetOTF/SC/$F"
+  URL2="https://github.com/notofonts/noto-cjk/raw/main/Sans/SubsetOTF/SC/$F"
   download "$URL1" "$FONT_DIR/$F" || download "$URL2" "$FONT_DIR/$F" || true
-  [ -s "$FONT_DIR/$F" ] && log "$F 下好 $(du -h "$FONT_DIR/$F" | cut -f1)" || log "$F 下载失败"
+  if valid_font "$FONT_DIR/$F"; then log "$F 下好 $(du -h "$FONT_DIR/$F" | cut -f1)"; else log "$F 下载失败或不是字体文件"; rm -f "$FONT_DIR/$F"; fi
 done
 # fontconfig 本体 + 库（fc-list / fc-cache），解到 $LIB_DIR
 deb_install "$LIB_DIR" fontconfig libfontconfig1
@@ -404,6 +415,31 @@ EOF
   chmod +x "$VENV_BIN/Xvfb"
   ln -sf "$VENV_BIN/Xvfb" "$BIN_DIR/Xvfb" 2>/dev/null || true
   log "Xvfb 已放到 $VENV_BIN/Xvfb（PATH 内：$(command -v Xvfb || echo 未找到)）"
+  # X server 写死了 /usr/bin/xkbcomp（编译进二进制的 XKB_BIN_DIR，PATH 加了也没用；
+  # v3 日志为证："sh: 1: /usr/bin/xkbcomp: not found"）。本地核对过 bookworm 版
+  # Xvfb 二进制：全文件只有一个 "/usr/bin" 出现，就在 XKB 默认目录表里
+  # （旁边是 /usr/share/X11/xkb）。把它等长替换成 /tmp/x，再把 xkbcomp 拷过去。
+  if [ -x "$XVFB_ROOT/usr/bin/Xvfb" ]; then
+    mkdir -p /tmp/x
+    cp -f "$XVFB_ROOT/usr/bin/xkbcomp" /tmp/x/xkbcomp 2>/dev/null && chmod +x /tmp/x/xkbcomp
+    "$PY" - "$XVFB_ROOT/usr/bin/Xvfb" <<'PYEOF' 2>&1 | sed 's/^/[altare-user-env:xkb] /'
+import sys
+path = sys.argv[1]
+data = open(path, 'rb').read()
+if b'/tmp/x\x00' in data and data.count(b'/usr/bin\x00') == 0:
+    print('已打过补丁，跳过')
+elif data.count(b'/usr/bin\x00') != 1:
+    print('警告：/usr/bin 出现 %d 次（期望 1 次），不打补丁' % data.count(b'/usr/bin\x00'))
+else:
+    open(path, 'wb').write(data.replace(b'/usr/bin\x00', b'/tmp/x\x00\x00\x00', 1))
+    print('已把 Xvfb 里的 /usr/bin 改成 /tmp/x')
+PYEOF
+    if [ -x /tmp/x/xkbcomp ]; then
+      log "xkbcomp 已放到 /tmp/x/xkbcomp：$(LD_LIBRARY_PATH="$XVFB_ROOT/usr/lib/$LIB_TRIPLET:$LIB_PATHS" /tmp/x/xkbcomp 2>&1 | head -1 | cut -c1-80)"
+    else
+      log "xkbcomp 没放到 /tmp/x（$XVFB_ROOT/usr/bin/xkbcomp 不在？）"
+    fi
+  fi
   # 冒烟测试：起一个 Xvfb 看看能不能活 3 秒（键盘数据缺失会在这里暴露）
   XKB_ARGS=""
   [ -d "$XVFB_ROOT/usr/share/X11/xkb" ] && XKB_ARGS="-xkbdir $XVFB_ROOT/usr/share/X11/xkb"
