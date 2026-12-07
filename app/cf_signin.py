@@ -658,7 +658,7 @@ def env_status():
     return {
         "chromium": chrome_path(),
         "playwright": playwright_ready(),
-        "xvfb": bool(shutil.which("Xvfb")),
+        "xvfb": bool(xvfb_bin()),
         "fonts": fonts_ready(),
     }
 
@@ -1000,7 +1000,7 @@ def env_detail(base_dir=""):
         "chromium_version": chromium_version(chrome),
         "chrome_official": official,
         "chrome_missing_libs": missing_libs,
-        "xvfb": bool(shutil.which("Xvfb")),
+        "xvfb": bool(xvfb_bin()),
         "fonts": fonts_ready(),
         "arch": arch,
         "chrome_supported": supported,
@@ -1539,6 +1539,17 @@ def _stop_display():
         os.environ.pop("DISPLAY", None)
 
 
+def xvfb_bin():
+    """Altare 等非 root 部署：Xvfb 装在用户目录，用 TG_XVFB_PATH 指路。
+
+    未设置时沿用 PATH 查找；只在用户目录部署时生效，不改其他部署的行为。
+    """
+    path = str(os.environ.get("TG_XVFB_PATH") or "").strip()
+    if path and os.path.exists(path):
+        return path
+    return shutil.which("Xvfb") or ""
+
+
 def ensure_display(width=1366, height=900):
     """尽量用 Xvfb 跑有头 Chromium：Turnstile 对无头环境更敏感。
 
@@ -1550,15 +1561,21 @@ def ensure_display(width=1366, height=900):
         return os.environ["DISPLAY"]
     if _DISPLAY["value"] and _DISPLAY["size"] == (width, height):
         return _DISPLAY["value"]
-    if not shutil.which("Xvfb"):
+    xvfb = xvfb_bin()
+    if not xvfb:
         return ""
     _stop_display()
     display = ":99"
     try:
         import subprocess
 
+        cmd = [xvfb, display, "-screen", "0", "%dx%dx24" % (width, height), "-nolisten", "tcp"]
+        xkbdir = str(os.environ.get("TG_XVFB_XKBDIR") or "").strip()
+        if xkbdir:
+            # 用户空间部署：键盘数据文件不在 /usr/share/X11/xkb，显式指路。
+            cmd += ["-xkbdir", xkbdir]
         proc = subprocess.Popen(
-            ["Xvfb", display, "-screen", "0", "%dx%dx24" % (width, height), "-nolisten", "tcp"],
+            cmd,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
