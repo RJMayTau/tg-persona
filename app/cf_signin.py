@@ -1538,6 +1538,20 @@ def _clean_x11_unix_dir():
         pass
 
 
+def _xkbdir():
+    """Xvfb 的 -xkbdir：优先环境变量；未设置时回落到部署脚本放键盘数据的
+    常规位置 ~/xvfb-root/usr/share/X11/xkb（有 rules/ 才算）。没有 -xkbdir
+    时 X server 会去默认 /usr/share/X11/xkb 找 rules，用户空间部署里没有，
+    键盘初始化就失败。"""
+    xkbdir = str(os.environ.get("TG_XVFB_XKBDIR") or "").strip()
+    if xkbdir:
+        return xkbdir
+    cand = os.path.join(os.path.expanduser("~"), "xvfb-root", "usr", "share", "X11", "xkb")
+    if os.path.isdir(os.path.join(cand, "rules")):
+        return cand
+    return ""
+
+
 def _stop_display():
     proc = _DISPLAY.get("proc")
     if proc is not None:
@@ -1685,10 +1699,19 @@ def ensure_display(width=1366, height=900, log=None):
         # unix socket 大概率不存在，Chrome 要靠 TCP（:99 → 127.0.0.1:6099）
         # 才能连上显示；只监听本容器，不对外暴露。
         cmd = [xvfb, display, "-screen", "0", "%dx%dx24" % (width, height)]
-        xkbdir = str(os.environ.get("TG_XVFB_XKBDIR") or "").strip()
+        xkbdir = _xkbdir()
         if xkbdir:
             # 用户空间部署：键盘数据文件不在 /usr/share/X11/xkb，显式指路。
             cmd += ["-xkbdir", xkbdir]
+        # X server 的详细报错（LogMessage）只进日志文件不进 stderr；
+        # 指定到 /tmp 才能在失败时读到真正原因（默认 /var/log 写不进）。
+        xlog_path = os.path.join(tempfile.gettempdir(), "Xorg-99.log")
+        cmd += ["-logfile", xlog_path]
+        if log is not None:
+            rules_ok = bool(xkbdir) and os.path.isdir(os.path.join(xkbdir, "rules"))
+            log("Xvfb：xkbdir=%s，rules=%s" % (
+                xkbdir or "未设置（回落无）",
+                "在" if rules_ok else "不在"))
         err_path = os.path.join(tempfile.gettempdir(), "xvfb-last.log")
         err_file = open(err_path, "w")
         proc = subprocess.Popen(
@@ -1715,6 +1738,18 @@ def ensure_display(width=1366, height=900, log=None):
                 else:
                     shown = "头：" + data[:900] + " ｜ 尾：" + data[-600:]
                 log("Xvfb 启动失败（%s），本次改走无头：%s" % (xvfb, shown))
+                # 详细报错在 Xorg 日志文件里（stderr 上只有最后一句）：
+                # 只留含 XKB/(EE)/Error 的行，免得整份日志刷屏。
+                try:
+                    with open(xlog_path, "rb") as f:
+                        xlog = f.read().decode("utf-8", "replace")
+                    lines = [ln.strip() for ln in xlog.splitlines()
+                             if ("XKB" in ln or "(EE)" in ln or "Error" in ln)]
+                    detail = "\n".join(lines[-15:]) if lines else xlog.strip()[-800:]
+                    if detail:
+                        log("Xvfb 详细日志：%s" % detail[:1200])
+                except Exception:  # noqa: BLE001
+                    pass
             _stop_display()
             return ""
         os.environ["DISPLAY"] = display
