@@ -2467,6 +2467,28 @@ async def _wait_clearance(page, log, timeout=75):
     return False
 
 
+async def _verify_area_debug(page):
+    """Turnstile 30 秒没出现时，记一笔验证区里到底有什么（iframe/img/turnstile），
+    免得下次只能猜是检测漏了还是控件根本没加载。"""
+    try:
+        return await page.evaluate(
+            """() => {
+              const out = [];
+              out.push('turnstile=' + (typeof window.turnstile !== 'undefined' ? 'yes' : 'no'));
+              const frames = Array.from(document.querySelectorAll('iframe')).slice(0, 6)
+                .map(f => (f.src || '').slice(0, 90));
+              out.push('iframes=' + JSON.stringify(frames));
+              const imgs = Array.from(document.querySelectorAll('img')).slice(0, 8)
+                .map(im => ((im.src || '').slice(0, 90) + (im.complete && im.naturalWidth > 0 ? '' : ' [破图]')));
+              out.push('imgs=' + JSON.stringify(imgs));
+              const cf = document.querySelector('.cf-turnstile');
+              out.push('cf-turnstile=' + (cf ? cf.outerHTML.slice(0, 200) : 'none'));
+              return out.join(' | ');
+            }""")
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 async def _wait_confirm_ready(page, target, log, timeout=45, click_after=40, min_none=30,
                               need_button=True, job_state=None):
     """三种情况都伺候：自己就验证好了 / 要手动点勾 / 干脆没有验证。
@@ -2502,6 +2524,9 @@ async def _wait_confirm_ready(page, target, log, timeout=45, click_after=40, min
         if state == "none" and enabled and (time.monotonic() - started) >= min_none:
             log("等了 %d 秒都没出现 Turnstile 控件，%s"
                 % (min_none, "按钮可用" if need_button else "按自动签到继续"))
+            dbg = await _verify_area_debug(page)
+            if dbg:
+                log("验证区现状：%s" % str(dbg)[:600])
             return True
         if state == "fail" and detail and detail != last_note:
             last_note = detail
