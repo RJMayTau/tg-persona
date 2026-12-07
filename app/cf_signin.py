@@ -2510,6 +2510,8 @@ async def _wait_confirm_ready(page, target, log, timeout=45, click_after=40, min
     但有的站（Levilde）是反过来的：勾选框已经渲染出来在等点击，验证一过就得
     立刻点签到，拖久了站点就判请求异常。所以控件一旦进入 wait（已渲染、等点击）
     状态，静置 10 秒就点勾，不必等满 click_after；token 一拿到就立刻返回点签到。
+    点勾后至少隔 5 秒才允许再点：token 一般 2–3 秒才出来，1 秒一轮的检测会
+    在 token 到来之前又点一次，二次点击会重新触发验证、让页面拿到的 token 对不上。
     """
     clicks = 0
     attempts = 0
@@ -2518,6 +2520,7 @@ async def _wait_confirm_ready(page, target, log, timeout=45, click_after=40, min
     confirm_text = str(target.get("confirm") or "立即签到")
     started = time.monotonic()
     wait_since = None
+    last_click = 0.0
     deadline = started + timeout
     while time.monotonic() < deadline:
         if job_state and str(job_state.get("return_url") or "").strip():
@@ -2558,10 +2561,12 @@ async def _wait_confirm_ready(page, target, log, timeout=45, click_after=40, min
         if token:
             log("拿到 Turnstile token（%d 位）" % len(token))
             return True
-        if attempts < 3 and ((time.monotonic() - started) >= click_after
+        now = time.monotonic()
+        if attempts < 3 and (now - last_click) >= 5 and ((now - started) >= click_after
                              or (wait_since is not None
-                                 and (time.monotonic() - wait_since) >= 10)):
+                                 and (now - wait_since) >= 10)):
             attempts += 1
+            last_click = now
             log("准备点人机验证勾选框（第 %d 次）" % attempts)
             if await _click_turnstile(page, log):
                 clicks += 1
@@ -3436,6 +3441,7 @@ async def _drive_page(page, url, target, log, shot_dir, shots, navigate=True,
         state["shot_dir"] = shot_dir
         state["shots"] = shots
     hits = []
+    cookie_state = {"names": []}
 
     def _watch_req(req):
         if not _is_api_post(req):
@@ -3445,11 +3451,14 @@ async def _drive_page(page, url, target, log, shot_dir, shots, navigate=True,
         except Exception:  # noqa: BLE001
             data = ""
         headers = req.headers or {}
-        cookie = str(headers.get("cookie") or "")
+        # Playwright 的 request.headers 从不带 Cookie 头（本地实测：context 里有
+        # cf_clearance，请求头里也没有 cookie 键），所以别从头里读；用验证后记下
+        # 的 context cookie 名单为准。
+        names = cookie_state.get("names") or []
         log("签到请求 %s：%d 字节，UA=%s，来源=%s，类型=%s，Cookie=%s，XHR=%s"
             % (_api_path(req.url), len(data.encode("utf-8")), str(headers.get("user-agent") or "")[:40],
                str(headers.get("origin") or "")[:40], str(headers.get("content-type") or "")[:30],
-               "cf_clearance" if "cf_clearance=" in cookie else "无",
+               "cf_clearance" if "cf_clearance" in names else (",".join(names) if names else "未确认"),
                str(headers.get("x-requested-with") or "无")[:20]))
         try:
             import json as _json
@@ -3587,6 +3596,7 @@ async def _drive_page(page, url, target, log, shot_dir, shots, navigate=True,
                                                   log, deadline=deadline)
                 elif name == "wait_cf":
                     text = await _step_wait_cf(page, target, log, deadline=deadline)
+                    cookie_state["names"] = await _cookie_names(page)
                 elif name == "click":
                     text = await _step_click(page, target, arg, log, deadline=deadline)
                     if login_click_pending and _is_login_click_label(arg):
