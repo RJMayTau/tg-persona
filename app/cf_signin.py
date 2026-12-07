@@ -2495,6 +2495,9 @@ async def _wait_confirm_ready(page, target, log, timeout=45, click_after=40, min
 
     click_after 之前先纯等：Turnstile 接管后常要几十秒自己走完，过早去点勾
     反而把它拖在「请先完成人机验证」。
+    但有的站（Levilde）是反过来的：勾选框已经渲染出来在等点击，验证一过就得
+    立刻点签到，拖久了站点就判请求异常。所以控件一旦进入 wait（已渲染、等点击）
+    状态，静置 10 秒就点勾，不必等满 click_after；token 一拿到就立刻返回点签到。
     """
     clicks = 0
     attempts = 0
@@ -2502,12 +2505,18 @@ async def _wait_confirm_ready(page, target, log, timeout=45, click_after=40, min
     last_note = ""
     confirm_text = str(target.get("confirm") or "立即签到")
     started = time.monotonic()
+    wait_since = None
     deadline = started + timeout
     while time.monotonic() < deadline:
         if job_state and str(job_state.get("return_url") or "").strip():
             log("验证接口已返回 return_url，提前进入回机器人")
             return True
         state, detail = await _turnstile_state(page)
+        if state == "wait":
+            if wait_since is None:
+                wait_since = time.monotonic()
+        else:
+            wait_since = None
         if not portal_clicked and state == "none" and (time.monotonic() - started) >= 1:
             portal_clicked = True
             if await _click_verify_portal(page, log, skip_text=confirm_text):
@@ -2537,7 +2546,9 @@ async def _wait_confirm_ready(page, target, log, timeout=45, click_after=40, min
         if token:
             log("拿到 Turnstile token（%d 位）" % len(token))
             return True
-        if attempts < 3 and (time.monotonic() - started) >= click_after:
+        if attempts < 3 and ((time.monotonic() - started) >= click_after
+                             or (wait_since is not None
+                                 and (time.monotonic() - wait_since) >= 10)):
             attempts += 1
             log("准备点人机验证勾选框（第 %d 次）" % attempts)
             if await _click_turnstile(page, log):
@@ -2545,7 +2556,7 @@ async def _wait_confirm_ready(page, target, log, timeout=45, click_after=40, min
                 log("人机验证点击次数：%d" % clicks)
             else:
                 log("第 %d 次没点到勾选框，继续等" % attempts)
-        await asyncio.sleep(2)
+        await asyncio.sleep(1)
     return False
 
 
