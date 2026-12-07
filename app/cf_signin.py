@@ -2240,7 +2240,9 @@ async def _mouse_click_button(page, button):
                 el.scrollIntoView({block: 'center', inline: 'nearest'});
                 const r = el.getBoundingClientRect();
                 if (r.width < 1 || r.height < 1) return null;
-                return {x: r.x + r.width / 2, y: r.y + r.height / 2};
+                const cx = r.x + r.width / 2, cy = r.y + r.height / 2;
+                if (cx < 0 || cy < 0 || cx >= window.innerWidth || cy >= window.innerHeight) return null;
+                return {x: cx, y: cy};
             }"""
         )
     except Exception:  # noqa: BLE001
@@ -2291,7 +2293,8 @@ async def _confirm_enabled(page, confirm_text):
         try:
             await _scroll_into_view(button)
             if await button.is_enabled() and await button.is_visible():
-                return True
+                if await _on_screen(page, await _element_debug(button)):
+                    return True
         except Exception:
             continue
     return False
@@ -2569,6 +2572,29 @@ async def _wait_confirm_ready(page, target, log, timeout=45, click_after=40, min
     return False
 
 
+async def _on_screen(page, info):
+    """只认屏内按钮：侧边菜单收起时里面的按钮仍在 DOM 里、is_visible 也为真，
+    但坐标在屏外（x 为负），按坐标点过去打不到东西。中心点在视口内才算可点；
+    拿不到尺寸时不拦，避免误杀。"""
+    try:
+        x = float(info.get("x", -1))
+        y = float(info.get("y", -1))
+        w = float(info.get("w", 0))
+        h = float(info.get("h", 0))
+        if w < 1 or h < 1:
+            return False
+        size = page.viewport_size or {}
+        vw = float(size.get("width") or 0)
+        vh = float(size.get("height") or 0)
+        if vw <= 0 or vh <= 0:
+            wh = await page.evaluate("() => [window.innerWidth, window.innerHeight]")
+            vw, vh = float(wh[0]), float(wh[1])
+        cx, cy = x + w / 2, y + h / 2
+        return 0 <= cx < vw and 0 <= cy < vh
+    except Exception:  # noqa: BLE001
+        return True
+
+
 async def _click_confirm(page, target, log, allow_fallback=True):
     """按候选文字和页面顺序找按钮；每个按钮先滚到自身位置，再按坐标点击。"""
     texts = _confirm_texts(target) if allow_fallback else [str(target.get("confirm") or "")]
@@ -2599,6 +2625,11 @@ async def _click_confirm(page, target, log, allow_fallback=True):
                     continue
                 info = await _element_debug(button)
                 log("滚动后「%s」位置 (%s,%s)" % (text, info.get("x", "?"), info.get("y", "?")))
+                if not await _on_screen(page, info):
+                    log("「%s」在屏外（位置 (%s,%s) %sx%s），跳过，找下一个"
+                        % (text, info.get("x", "?"), info.get("y", "?"),
+                           info.get("w", "?"), info.get("h", "?")))
+                    continue
                 # locator.click 会等元素稳定，页面自动滚动时永远等不到；按当前坐标点。
                 clicked = await _mouse_click_button(page, button)
                 if not clicked:
