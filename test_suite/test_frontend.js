@@ -283,8 +283,8 @@ async function test(name,fn){
   });
   await test('统一备份上传控件包含开关时间账号与手动入口',async()=>{
     const settings=html.slice(html.indexOf('<section id="tab-settings">'),html.indexOf('</main>'));
-    for(const id of ['unifiedBackupEnabled','unifiedBackupTime','unifiedBackupAccount','unifiedBackupSave','unifiedBackupNow','unifiedBackupStatus'])assert(settings.includes('id="'+id+'"'));
-    for(const id of ['webdavEnabled','webdavUrl','webdavUsername','webdavPassword','webdavSave','webdavStatus'])assert(settings.includes('id="'+id+'"'));
+    for(const id of ['unifiedBackupEnabled','unifiedBackupConfig','unifiedBackupTime','unifiedBackupAccount','unifiedBackupSave','unifiedBackupNow','unifiedBackupStatus'])assert(settings.includes('id="'+id+'"'));
+    for(const id of ['webdavEnabled','webdavConfig','webdavUrl','webdavUsername','webdavPassword','webdavSave','webdavStatus'])assert(settings.includes('id="'+id+'"'));
     assert(js.includes('function syncWebdavForm')&&js.includes('/api/migration/webdav'));
     assert(settings.includes('一条消息发送全部备份'));
     assert(settings.includes('各文件原来的单独上传时间全部失效'));
@@ -2847,8 +2847,10 @@ async function test(name,fn){
     let request;app.api=async(p,o)=>{if(o&&o.method==='PUT')request=[p,o];return o&&o.method==='PUT'?{ok:true}:{enabled:false,accounts:[]}};ex('autoBackupBusy=false');q('#autoBackupTime').value='05:15';q('#autoBackupAccount').value='second';q('#autoBackupCaptionPassword').checked=true;q('#autoBackupPassword').value='secret123';
     await ex('saveAutoBackup()');assert.strictEqual(request[0],'/api/migration/auto-backup');assert.deepStrictEqual(JSON.parse(request[1].body),{enabled:1,time:'05:15',account:'second',caption_password:1,password:'secret123'});
     let ran=false;app.api=async(p,o)=>{if(p==='/api/migration/auto-backup/run'){ran=true;return {ok:true,file:'tg-persona-migration-1.tgp',removed:2}}return {enabled:true,time:'05:15',account:'second',caption_password:true,password_present:true,last_run:'2026-11-12 05:15',last_error:'',accounts:[{id:'default',label:'默认',logged_in:true}]}};app.window.confirm=()=>true;await ex('runAutoBackupNow()');assert(ran);assert(q('#autoBackupStatus').textContent.includes('2026-11-12 05:15'));assert(!q('#autoBackupNow').disabled);
-    ex('autoBackupBusy=false');q('#autoBackupEnabled').checked=false;ex('syncAutoBackupForm()');assert(q('#autoBackupFields').classList.contains('hidden'));
-    q('#webdavEnabled').checked=true;ex('syncWebdavForm()');assert(!q('#webdavFields').classList.contains('hidden'));q('#webdavEnabled').checked=false;ex('syncWebdavForm()');assert(q('#webdavFields').classList.contains('hidden'));
+    ex('autoBackupBusy=false');q('#autoBackupEnabled').checked=false;ex('syncAutoBackupForm()');assert(q('#autoBackupConfig').classList.contains('hidden'));assert(!q('#autoBackupSave').classList.contains('hidden'),'关闭自动备份后保存按钮必须保留');
+    let offReq;app.api=async(p,o)=>{if(o&&o.method==='PUT')offReq=[p,o];return {enabled:false,time:'05:15',account:'second',caption_password:true,password_present:true,last_run:'',last_error:'',accounts:[{id:'default',label:'默认',logged_in:true}]}};await ex('saveAutoBackup()');assert(offReq&&JSON.parse(offReq[1].body).enabled===0,'关闭自动备份要能提交 enabled:0');
+    q('#unifiedBackupEnabled').checked=false;ex('syncUnifiedBackupForm()');assert(q('#unifiedBackupConfig').classList.contains('hidden'));assert(!q('#unifiedBackupSave').classList.contains('hidden'),'关闭统一上传后保存按钮必须保留');
+    q('#webdavEnabled').checked=true;ex('syncWebdavForm()');assert(!q('#webdavConfig').classList.contains('hidden'));q('#webdavEnabled').checked=false;ex('syncWebdavForm()');assert(q('#webdavConfig').classList.contains('hidden'));assert(!q('#webdavSave').classList.contains('hidden'),'关闭 WebDAV 后保存按钮必须保留');
     let wreq;app.api=async(p,o)=>{if(o&&o.method==='PUT')wreq=[p,o];return {ok:true,accounts:[]}};ex('webdavBusy=false');q('#webdavEnabled').checked=true;q('#webdavUrl').value=' https://dav.example.com/dav ';q('#webdavUsername').value=' u ';q('#webdavPassword').value='secret';await ex('saveWebdav()');assert.strictEqual(wreq[0],'/api/migration/webdav');assert.deepStrictEqual(JSON.parse(wreq[1].body),{enabled:1,url:'https://dav.example.com/dav',username:'u',password:'secret'});
   });
   await test('观看保活日志有独立分类并展示账号影片和步骤',async()=>{
@@ -3164,13 +3166,19 @@ async function test(name,fn){
     assert.strictEqual(element('#sSourceImage').checked,true);
     assert.strictEqual(element('#sSourceText').checked,false);
   });
-  await test('文本验证不提交验证来源且关闭旧验证码开关',async()=>{
-    prepareSignin();element('#sRecognitionMode').value='text';element('#sSourceText').checked=true;
+  await test('文本验证提交验证来源且关闭旧验证码开关',async()=>{
+    prepareSignin();element('#sRecognitionMode').value='text';element('#sSourceImage').checked=false;element('#sSourceText').checked=true;
     let request;context.api=async(p,o)=>{request=[p,o];return {}};await run("saveAuto('signin')");
     const body=JSON.parse(request[1].body);
     assert.strictEqual(body.signin_recognition_mode,'text');
-    assert.strictEqual(body.signin_captcha_source,'');
+    assert.strictEqual(body.signin_captcha_source,'text');
     assert.strictEqual(body.signin_captcha,0);
+    prepareSignin();element('#sRecognitionMode').value='text';element('#sSourceImage').checked=true;element('#sSourceText').checked=true;
+    let requestBoth;context.api=async(p,o)=>{requestBoth=[p,o];return {}};await run("saveAuto('signin')");
+    const bodyBoth=JSON.parse(requestBoth[1].body);
+    assert.strictEqual(bodyBoth.signin_recognition_mode,'text');
+    assert.strictEqual(bodyBoth.signin_captcha_source,'image,text');
+    assert.strictEqual(bodyBoth.signin_captcha,0);
     prepareSignin();element('#sRecognitionMode').value='emoji';
     let request2;context.api=async(p,o)=>{request2=[p,o];return {}};await run("saveAuto('signin')");
     const body2=JSON.parse(request2[1].body);
@@ -3202,6 +3210,15 @@ async function test(name,fn){
     editSignin({signin_recognition_mode:'emoji'});
     assert.strictEqual(element('#sCaptchaSourceWrap').classList.contains('hidden'),true);
     assert.strictEqual(element('#sEmojiHintWrap').classList.contains('hidden'),false);
+  });
+  await test('文本验证回填保留图片加文本来源',async()=>{
+    editSignin({signin_recognition_mode:'text',signin_captcha_source:'image,text'});
+    assert.strictEqual(element('#sCaptchaSourceWrap').classList.contains('hidden'),false);
+    assert.strictEqual(element('#sSourceImage').checked,true);
+    assert.strictEqual(element('#sSourceText').checked,true);
+    editSignin({signin_recognition_mode:'text',signin_captcha_source:'text'});
+    assert.strictEqual(element('#sSourceImage').checked,false);
+    assert.strictEqual(element('#sSourceText').checked,true);
   });
   await test('签到摘要显示文本验证与图片加文本来源',async()=>{
     context.autoInput={type:'signin',target:'@b',command:'/sign',signin_recognition_mode:'text'};
@@ -3885,6 +3902,7 @@ async function test(name,fn){
     assert(html.includes('class="time-triple notify-times"')&&html.includes('class="ka-window-row"')&&html.includes('.notify-times>div:first-child{grid-column:1/-1}')&&html.includes('.ka-window-row>div:first-child{grid-column:1/-1}'),'推送汇总和保活范围要先整行，其余两个时间再并排');
     assert(html.includes('id="waterAiSkillUploadEnabled"')&&html.includes('id="waterAiSkillDistillEnabled"')&&html.indexOf('id="waterAiSkillUploadTime"')>html.indexOf('id="waterAiSkillDistillEnabled"'),'上传和提炼要先排两个开关，再排两个时间');
     assert(!html.includes('type="datetime-local"'),'目标日期时间字段不能再保留原生 datetime-local');
+    assert(html.includes('function tpBindWheel')&&html.includes("addEventListener('wheel'")&&html.includes('Math.abs(dy)<20')&&html.includes('el.scrollTop=next*TP_IH'),'桌面鼠标滚轮一格只走一行，触控板小步滚动保留原生');
   });
   await test('观看保号编辑已有账号时先加载并回填身份模板',async()=>{
     // 前面的用例把 loadEmbyTemplates 替换成空实现，这里恢复真实实现。
