@@ -175,6 +175,22 @@ async function test(name,fn){
     element('#gAll').listeners.click({target:{closest:()=>({dataset:{removeGroup:'-10012'}})}});
     assert.deepStrictEqual(calls.at(-1),['removeGroup','-10012']);
   });
+  await test('群组列表按15条分段展开，第二次点击加载全部',async()=>{
+    context.groupInput=Array.from({length:31},(_,i)=>({chat_id:-1100-i,name:'分页群'+i,watched:false}));
+    run('allGroups=groupInput;watchedGroups=[];groupView="all";groupShown=15;renderGroups()');
+    let markup=element('#gAll').innerHTML;
+    assert.strictEqual((markup.match(/class="group-row/g)||[]).length,15,'首屏只显示15个群');
+    assert(markup.includes('>查看更多</button>'),'首屏底部显示查看更多');
+    run('loadMoreGroups()');
+    markup=element('#gAll').innerHTML;
+    assert.strictEqual((markup.match(/class="group-row/g)||[]).length,30,'查看更多后再显示15个');
+    assert(markup.includes('>加载全部</button>'),'第二批后底部显示加载全部');
+    run('loadMoreGroups()');
+    markup=element('#gAll').innerHTML;
+    assert.strictEqual((markup.match(/class="group-row/g)||[]).length,31,'点击加载全部后显示全部31个');
+    assert(!markup.includes('class="group-more"'),'全部加载后不再显示底部按钮');
+    run('groupShown=15;renderGroups()');
+  });
   await test('日志常用分类：抢注合并成一项，其余走下拉',async()=>{
     const area=html.slice(html.indexOf('<div class="seg log-kinds" id="logSeg">'),html.indexOf('<div class="card" id="logList">'));
     assert(area.includes('data-k="emby"')&&area.includes('观看保活'));
@@ -1401,12 +1417,13 @@ async function test(name,fn){
     for(const fn of ['loadState','loadAutos','loadSettings']){let done;clean.api=()=>new Promise(r=>done=r);const pending=cx(fn+'()');cx("selectedAccount='other';accountEpoch++;state={tg:{},logged_in:false};autos=[]");done(fn==='loadState'?{tg:{me:{name:'迟到client'}},logged_in:true,stats:{}}:fn==='loadAutos'?{autos:[{id:42,name:'迟到任务'}]}:{api_id:123456,api_hash:'mock-old-hash'});await pending;assert.strictEqual(cx('state.logged_in'),false);assert.strictEqual(cx('autos.length'),0);assert.notStrictEqual(q('#tgApiHash').value,'mock-old-hash');cx("selectedAccount='default';accountEpoch++")}
   });
   await test('账号标签纯文本，未登录默认隐藏，默认账号可清空移除，其他账号长按确认',async()=>{
-    ex("accounts=[{id:'default',label:'<img src=x>',logged_in:false},{id:'work',label:'工作',logged_in:true}];selectedAccount='default';renderAccounts()");assert.strictEqual(q('#accountTop').children[0].textContent,'工作 · 在线');assert(!q('#accountDelete').disabled);
+    assert(html.includes('data-fixed-label="切换账号"'),'顶栏账号按钮必须固定显示切换账号');assert(html.includes('#accountTop+.cs-control.cs-header .cs-chev{display:none}'),'顶栏账号按钮必须隐藏下拉箭头');ex("accounts=[{id:'default',label:'<img src=x>',logged_in:false},{id:'work',label:'工作',logged_in:true,me:{name:'工作昵称'}}];selectedAccount='default';renderAccounts()");assert.strictEqual(q('#accountTop').children[0].textContent,'在线 · 工作 · 工作昵称');assert(!q('#dotHead').classList.contains('on'));assert(!q('#accountDelete').disabled);
+    ex("accounts=[{id:'default',label:'默认',logged_in:false},{id:'work',label:'',logged_in:true,me:{name:'无备注昵称'}}];selectedAccount='work';renderAccounts()");assert.strictEqual(q('#accountTop').children[0].textContent,'在线 · 无备注昵称');assert(q('#dotHead').classList.contains('on'));
     ex("accounts=[{id:'default',label:'历史默认',logged_in:false},{id:'a',label:'A',logged_in:true},{id:'b',label:'B',logged_in:true},{id:'c',label:'C',logged_in:true}];selectedAccount='a';renderAccounts();updateSettingsHub()");assert.strictEqual(q('#msetAccountVal').textContent,'3 个账号');
     ex("accounts=[{id:'default',label:'历史默认',logged_in:false,phase:'error',error:'未找到登录会话，请重新登录'},{id:'a',label:'A',logged_in:true}];selectedAccount='default';renderAccounts()");assert(q('#accountStatus').textContent.includes('未找到登录会话，请重新登录'));
     let sent=0,holds=[];app.api=async()=>{sent++;return {}};app.holdConfirm=opts=>{holds.push(opts);return true};await ex("manageAccount('delete')");assert.strictEqual(sent,0);
     ex("selectedAccount='work';renderAccounts()");holds=[];await ex("manageAccount('delete')");assert.strictEqual(holds.length,1);assert(holds[0].label.includes('长按'));assert(holds[0].sub.includes('不可恢复'));assert.strictEqual(sent,0);
-    ex("accounts=[{id:'default',label:'大号',logged_in:true},{id:'work',label:'工作',logged_in:true}];selectedAccount='default';renderAccounts()");assert.strictEqual(q('#accountTop').children[0].textContent,'大号 · 在线');assert(!q('#accountDelete').disabled);
+    ex("accounts=[{id:'default',label:'大号',logged_in:true,me:{name:'大号昵称'}},{id:'work',label:'工作',logged_in:true,me:{name:'工作昵称'}}];selectedAccount='default';renderAccounts()");assert.strictEqual(q('#accountTop').children[0].textContent,'在线 · 大号 · 大号昵称');assert(q('#dotHead').classList.contains('on'));assert(!q('#accountDelete').disabled);
     const oldLoad=app.loadAccounts;let endpoint='';holds=[];app.api=async p=>{endpoint=p;return {ok:true,hidden:true}};app.loadAccounts=async()=>{ex("accounts=accounts.filter(a=>a.id!=='default');selectedAccount='work';renderAccounts();$('#accountResult').textContent=''")};
     await ex("manageAccount('delete')");assert.strictEqual(holds.length,1);assert(holds[0].title.includes('移除默认账号'));assert.strictEqual(endpoint,'');
     await holds[0].onConfirm();assert.strictEqual(endpoint,'/api/accounts/default/detach');assert.strictEqual(q('#accountResult').textContent,'默认账号已从列表移除');app.loadAccounts=oldLoad;
@@ -1996,6 +2013,9 @@ async function test(name,fn){
     assert(html.includes("water:['AUTO / CHAT','水群']"));
     assert(html.includes('4500')&&html.includes('%tabs.length'));
     assert(html.includes("card.addEventListener('mouseenter',stop)")&&html.includes("document.addEventListener('visibilitychange'"));
+    assert(html.includes('class="demo-collapse"')&&html.includes('tgp_feature_demo_collapsed')&&html.includes('tgp_feature_demo_seen'),'功能演示要支持收起并记住首次展开');
+    assert(html.includes('name="tgp-version"')&&html.includes('FEATURE_DEMO_VERSION')&&html.includes("'tgp_feature_demo_collapsed:'+FEATURE_DEMO_VERSION"),'演示收起状态要按版本隔离，升级后重新首次展开');
+    assert(html.includes("card.classList.toggle('collapsed'")&&html.includes("localStorage.setItem(FEATURE_DEMO_COLLAPSED_KEY,collapsed?'1':'0')"),'收起状态要持久化');
   });
   await test('未登录首页先看功能演示，右下角再点登录',async()=>{
     assert(html.includes('id="previewGate"')&&html.includes('id="previewDemo"'));
@@ -2009,6 +2029,7 @@ async function test(name,fn){
     assert(!html.includes('{showLoginGate();throw'));
     assert(html.includes('function mountFeatureDemo(card){')&&html.includes('mountFeatureDemo(host)'));
     assert(html.includes('host.innerHTML=main.innerHTML'));
+    assert(html.includes("host.querySelectorAll('.demo-collapse').forEach(el=>el.remove())"),'登录页预览不显示收起按钮');
     assert(html.includes('if(main&&!host.dataset.built)')||html.includes('if(host&&main&&!host.dataset.built)'));
     const logout=slice('async function doBurnLogout(){','toast(\'已退出面板\');');
     assert(logout.includes('showAuthLanding()')&&!logout.includes('showLoginGate(true)'));
@@ -4078,6 +4099,7 @@ async function test(name,fn){
     assert(html.indexOf('id="btnPanelOut"')>html.indexOf('id="tab-settings"'),'退出面板必须移到设置页内部');
     assert(html.indexOf('id="panelExitCard"')>html.indexOf('id="tab-settings"'),'设置页底部必须有退出卡片');
     assert(html.includes('class="card fold" id="panelExitCard"'),'退出面板默认折叠');
+    assert(html.includes('<span class="lbl">退出此面板</span>')&&html.includes('type="button">退出此面板</button>'),'退出卡片标题和按钮文案要显示“退出此面板”');
     assert(html.includes('<script src="/static/feature-search-config.js"></script>'),'缺少功能清单配置文件');
     assert(html.includes('<script src="/static/feature-search.js"></script>'),'缺少搜索界面脚本');
     assert(html.includes('日夜切换、账号、搜索成套更换'),'组件说明必须同步顶栏搜索入口');

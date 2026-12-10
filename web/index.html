@@ -4,6 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
 <meta name="theme-color" id="themeColor" content="#0b211e">
+<meta name="tgp-version" content="__TGP_VERSION__">
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA5NiA5NiIgd2lkdGg9IjUxMiIgaGVpZ2h0PSI1MTIiIHJvbGU9ImltZyIgYXJpYS1sYWJlbD0iVEcgUGVyc29uYSI+CiAgPHRpdGxlPlRHIFBlcnNvbmE8L3RpdGxlPgogIDxyZWN0IHdpZHRoPSI5NiIgaGVpZ2h0PSI5NiIgcng9IjI0IiBmaWxsPSIjN2M2YmZmIi8+CiAgPGcgdHJhbnNmb3JtPSJ0cmFuc2xhdGUoMCAzKSI+CiAgPHJlY3QgeD0iMTIiIHk9IjE0IiB3aWR0aD0iNzIiIGhlaWdodD0iNTAiIHJ4PSIyMCIgZmlsbD0iI2ZmZmZmZiIvPgogIDxnIGZpbGw9IiM3YzZiZmYiPgogICAgPGcgZmlsbC1vcGFjaXR5PSIwLjM1IiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgxNiAwKSI+CiAgICAgIDxjaXJjbGUgY3g9IjQwIiBjeT0iMzEiIHI9IjciLz4KICAgICAgPHBhdGggZD0iTTI3IDU2VjUyQzI3IDQ1IDMzIDQxIDQwIDQxQzQ3IDQxIDUzIDQ1IDUzIDUyVjU2WiIvPgogICAgPC9nPgogICAgPGNpcmNsZSBjeD0iNDAiIGN5PSIzMSIgcj0iNyIvPgogICAgPHBhdGggZD0iTTI3IDU2VjUyQzI3IDQ1IDMzIDQxIDQwIDQxQzQ3IDQxIDUzIDQ1IDUzIDUyVjU2WiIvPgogIDwvZz4KICA8ZyB0cmFuc2Zvcm09InRyYW5zbGF0ZSgzOSAzNS42KSBzY2FsZSguNTUpIj4KICAgIDxwYXRoIGQ9Ik0xNCA0NCBMODQgMTYgTDY0IDgwIEw0NyA1OCBaIiBmaWxsPSIjN2M2YmZmIiBzdHJva2U9IiM3YzZiZmYiIHN0cm9rZS13aWR0aD0iMTMiIHN0cm9rZS1saW5lam9pbj0icm91bmQiLz4KICAgIDxwYXRoIGQ9Ik0xNCA0NCBMODQgMTYgTDY0IDgwIEw0NyA1OCBaIiBmaWxsPSIjZmZmZmZmIi8+CiAgICA8cGF0aCBkPSJNNDcgNThMODQgMTYiIGZpbGw9Im5vbmUiIHN0cm9rZT0iIzdjNmJmZiIgc3Ryb2tlLXdpZHRoPSI1IiBzdHJva2UtbGluZWNhcD0icm91bmQiLz4KICA8L2c+CiAgPC9nPgo8L3N2Zz4K">
 <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon-180x180.png?v=2">
 <link rel="apple-touch-icon-precomposed" sizes="180x180" href="/apple-touch-icon-180x180.png?v=2">
@@ -174,8 +175,17 @@ h2{display:none}
 /* ---------- 总览功能演示 ---------- */
 .demo-card{padding:0;overflow:hidden;position:relative}
 .demo-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:13px 14px 10px;flex-wrap:wrap}
+.demo-head-main{min-width:0}
+.demo-kicker-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .demo-kicker{display:inline-block;font-size:9.5px;font-weight:700;letter-spacing:.8px;color:var(--acc);background:var(--acc-soft);padding:2px 7px;border-radius:999}
 .demo-title{font-size:15px;font-weight:700;margin-top:5px;letter-spacing:-.2px}
+.demo-collapse{display:inline-flex;align-items:center;gap:3px;border:0;background:transparent;color:var(--dim);font:inherit;font-size:10.5px;font-weight:600;padding:2px 4px;border-radius:6px;cursor:pointer}
+.demo-collapse:hover{color:var(--acc);background:var(--acc-soft)}
+.demo-collapse svg{width:12px;height:12px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;transition:transform .2s}
+.demo-card.collapsed .demo-collapse svg{transform:rotate(180deg)}
+.demo-card.collapsed .demo-stage{display:none}
+.demo-card.collapsed .demo-tabs{display:none}
+.demo-card.collapsed .demo-head{padding-bottom:11px}
 .demo-tabs{display:inline-flex;padding:3px;background:var(--panel2);border:1px solid var(--hair);border-radius:999;gap:2px}
 .demo-tab{border:0;background:transparent;color:var(--sub);font-size:11.5px;font-weight:600;padding:5px 9px;border-radius:999;cursor:pointer;white-space:nowrap}
 .demo-tab.on{background:var(--panel);color:var(--acc);box-shadow:0 1px 3px rgba(0,0,0,.1)}
@@ -1743,7 +1753,7 @@ html[data-theme="light"] .inst-ip-row{background:rgba(255,253,244,.6)}
 .mset-detail-body>.card>.fold-b,.mset-detail-body>.fold>.fold-b{padding-bottom:4px}
 @media(max-width:759px){
   #tab-settings>h2,#tab-settings>.sub,#tab-settings>.card{display:none}
-  #tab-settings>#panelExitCard{display:flex}
+  #tab-settings>#panelExitCard{display:block}
   #mSettingsHub{display:block}
   #tab-settings.m-set-detail #mSettingsHub{display:none}
   #tab-settings.m-set-detail #mSettingsDetail{display:block}
@@ -1985,11 +1995,22 @@ html[data-component="sketch"] .fs-item.sel{border-color:var(--sk-ink,#221d16)}
 }
 /* 退出面板：从顶栏移到设置页最底部，默认折叠 */
 #panelExitCard{margin-top:16px;border-color:var(--hair2)}
+#panelExitCard>.fold-h{gap:12px;min-height:36px}
+#panelExitCard>.fold-h .lbl{font-size:14px;font-weight:650}
+#panelExitCard .panel-exit-ico{color:var(--sub)}
 #panelExitCard>.fold-b{padding-top:14px}
 #panelExitCard .panel-exit-copy{min-width:0}
 #panelExitCard .panel-exit-copy .hint{margin:0 0 12px}
 #panelExitCard #btnPanelOut{min-height:40px;padding:0 18px;font-size:12.5px}
-@media(max-width:560px){#panelExitCard #btnPanelOut{width:100%;min-height:44px}}
+@media(max-width:759px){
+  #panelExitCard{margin:19px 0 10px;padding:0;border-color:var(--hair);border-radius:16px;overflow:hidden;box-shadow:0 8px 26px rgba(0,0,0,.10)}
+  #panelExitCard>.fold-h{min-height:60px;padding:11px 13px;gap:12px}
+  #panelExitCard>.fold-h .arrow{width:15px;height:15px}
+  #panelExitCard>.fold-b{margin:0;padding:0 13px 13px;border-top:1px solid var(--hair)}
+  #panelExitCard .panel-exit-copy{padding-top:12px}
+  #panelExitCard .panel-exit-copy .hint{margin:0 0 12px;font-size:12px;line-height:1.55}
+  #panelExitCard #btnPanelOut{width:100%;min-height:44px}
+}
 </style>
 <style>
 /* ---------- 主题组件：主题 / 组件 ---------- */
@@ -2657,6 +2678,9 @@ label:hover input[type="checkbox"]:not(:checked):not(:disabled)+.tick{background
 #tab-groups .group-row .group-check{display:flex;align-items:center;justify-content:center;width:24px;flex:none;margin:0;align-self:stretch}
 #tab-groups .group-row .group-check input{width:20px;height:20px;margin:0}
 #tab-groups .group-batchbar{display:grid;grid-template-columns:minmax(0,.8fr) minmax(0,1.2fr);gap:8px;margin:0 0 10px;padding:8px;border:1px solid var(--hair);border-radius:14px;background:var(--panel)}
+#tab-groups .group-more{display:flex;align-items:center;justify-content:center;width:100%;min-height:48px;padding:12px;border:0;border-radius:0;background:transparent;color:var(--acc);font:inherit;font-size:12.5px;font-weight:650;cursor:pointer}
+#tab-groups .group-more:hover{background:var(--acc-soft)}
+#tab-groups .group-more:active{background:var(--acc-soft2)}
 #tab-groups .group-loading{margin-top:10px}
 @media(max-width:520px){
   #tab-groups .groups-title{font-size:30px}
@@ -3106,7 +3130,7 @@ label:hover input[type="checkbox"]:not(:checked):not(:disabled)+.tick{background
 </div>
 
 <header>
-  <div class="logo"><span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 96 96" focusable="false"><rect width="96" height="96" rx="24" class="bm-tile"/><g transform="translate(0 3)"><rect x="12" y="14" width="72" height="50" rx="20" class="bm-card"/><g class="bm-ink"><g fill-opacity=".34" transform="translate(16 0)"><circle cx="40" cy="31" r="7"/><path d="M27 56V52C27 45 33 41 40 41C47 41 53 45 53 52V56Z"/></g><circle cx="40" cy="31" r="7"/><path d="M27 56V52C27 45 33 41 40 41C47 41 53 45 53 52V56Z"/></g><g transform="translate(39 35.6) scale(.55)"><path d="M14 44 L84 16 L64 80 L47 58 Z" class="bm-ink bm-plane"/><path d="M14 44 L84 16 L64 80 L47 58 Z" class="bm-card"/><path d="M47 58L84 16" fill="none" class="bm-crease"/></g></g></svg></span><span class="dot" id="dotHead"></span><span class="logo-copy"><span class="logo-title"><svg class="brand-wordmark" viewBox="-20 -20 585 104" role="img" aria-label="TG Persona" focusable="false"><use href="#brandWordmark"></use></svg></span><small>人形分身 · <span id="brandVersion">v--</span><span id="brandUpdate" class="hidden"> · 有更新</span></small></span></div>
+  <div class="logo"><span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 96 96" focusable="false"><rect width="96" height="96" rx="24" class="bm-tile"/><g transform="translate(0 3)"><rect x="12" y="14" width="72" height="50" rx="20" class="bm-card"/><g class="bm-ink"><g fill-opacity=".34" transform="translate(16 0)"><circle cx="40" cy="31" r="7"/><path d="M27 56V52C27 45 33 41 40 41C47 41 53 45 53 52V56Z"/></g><circle cx="40" cy="31" r="7"/><path d="M27 56V52C27 45 33 41 40 41C47 41 53 45 53 52V56Z"/></g><g transform="translate(39 35.6) scale(.55)"><path d="M14 44 L84 16 L64 80 L47 58 Z" class="bm-ink bm-plane"/><path d="M14 44 L84 16 L64 80 L47 58 Z" class="bm-card"/><path d="M47 58L84 16" fill="none" class="bm-crease"/></g></g></svg></span><span class="dot" id="dotHead" role="status" aria-label="当前账号离线" title="当前账号离线"></span><span class="logo-copy"><span class="logo-title"><svg class="brand-wordmark" viewBox="-20 -20 585 104" role="img" aria-label="TG Persona" focusable="false"><use href="#brandWordmark"></use></svg></span><small>人形分身 · <span id="brandVersion">v--</span><span id="brandUpdate" class="hidden"> · 有更新</span></small></span></div>
   <div class="spacer"></div>
   <div class="hdr-set" id="hdrSet" data-comp="pixel">
   <div class="icon" id="btnTheme" tabindex="0" onclick="hdrThemeTap(event)" onkeydown="hdrThemeKey(event)" role="switch" aria-checked="false" aria-label="切换深色 / 浅色模式" title="切换深色 / 浅色模式">
@@ -3114,7 +3138,7 @@ label:hover input[type="checkbox"]:not(:checked):not(:disabled)+.tick{background
     <span class="fs-mount" id="fsMountTop" aria-hidden="true"></span>
     <span class="sk-mount" id="skMountTop" aria-hidden="true"><label class="sk-switch"><input type="checkbox" id="skChk" aria-label="切换深色 / 浅色模式"><div class="sk-box"><div class="sk-clouds"></div><div class="sk-circle"><div class="sk-sunmoon"><div class="sk-moon"><div class="sk-spot"></div><div class="sk-spot"></div><div class="sk-spot"></div></div></div></div><div class="sk-stars"><i></i><i></i><i></i><i></i><i></i></div><div class="sk-aurora"></div><div class="sk-comets"><i></i><i></i></div></div></label></span>
   </div>
-  <select id="accountTop" aria-label="当前 Telegram 账号" onchange="switchAccount(this.value)" style="width:auto;max-width:160px"><option value="default">默认账号</option></select>
+  <select id="accountTop" aria-label="切换账号" data-fixed-label="切换账号" onchange="switchAccount(this.value)" style="width:auto;max-width:160px"><option value="default">切换账号</option></select>
   <button class="pill" id="btnFeatureSearch" type="button" onclick="openFeatureSearch()" aria-label="搜索全部功能" title="搜索全部功能（Ctrl / ⌘ + K）"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m16.5 16.5 4 4"/></svg><span class="fs-launch-label">搜索</span></button>
   </div>
 </header>
@@ -3139,8 +3163,8 @@ label:hover input[type="checkbox"]:not(:checked):not(:disabled)+.tick{background
     </div>
     <div class="card demo-card" id="featureDemo">
       <div class="demo-head">
-        <div>
-          <span class="demo-kicker">功能演示</span>
+        <div class="demo-head-main">
+          <div class="demo-kicker-row"><span class="demo-kicker">功能演示</span><button class="demo-collapse" type="button" aria-expanded="true" aria-label="收起功能演示"><span class="demo-collapse-text">收起</span><svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></button></div>
           <div class="demo-title">人形分身能干什么？</div>
         </div>
         <div class="demo-tabs" role="tablist" aria-label="功能演示">
@@ -5910,12 +5934,12 @@ label:hover input[type="checkbox"]:not(:checked):not(:disabled)+.tick{background
       </div>
     </div>
     <div class="card fold" id="panelExitCard">
-      <h3 class="fold-h" onclick="foldToggle(this)"><span class="lbl">退出面板</span><svg class="arrow" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg></h3>
+      <h3 class="fold-h" onclick="foldToggle(this)" aria-expanded="false"><span class="mset-ico panel-exit-ico" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="m16 17 5-5-5-5"/><path d="M21 12H9"/></svg></span><span class="lbl">退出此面板</span><svg class="arrow mset-arrow" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg></h3>
       <div class="fold-b">
         <div class="panel-exit-copy">
           <div class="hint">退出后需要重新输入面板密码；已登录账号、任务和配置不会受影响。</div>
         </div>
-        <button id="btnPanelOut" onclick="btnPanelOut()" class="danger" type="button">退出面板</button>
+        <button id="btnPanelOut" onclick="btnPanelOut()" class="danger" type="button">退出此面板</button>
       </div>
     </div>
   </section>
@@ -7103,14 +7127,44 @@ function visibleAccounts(){
   if(def.phase==='code_sent'||def.phase==='need_password')return accounts;
   return accounts.filter(a=>a.id!=='default');
 }
+function accountNick(a){
+  const me=(a&&a.me)||{};
+  const name=String(me.name||'').trim();
+  if(name)return name;
+  const username=String(me.username||'').trim();
+  return username?'@'+username:'';
+}
+function accountMenuLabel(a){
+  const status=a&&a.logged_in?'在线':'离线';
+  const label=String(a&&a.label||'').trim();
+  const nick=accountNick(a);
+  const parts=[status];
+  if(label)parts.push(label);
+  if(nick&&nick!==label)parts.push(nick);
+  return parts.join(' · ');
+}
+function paintHeadDot(){
+  const a=accounts.find(x=>x.id===selectedAccount);
+  const on=a?!!a.logged_in:!!(typeof state!=='undefined'&&state&&state.logged_in);
+  const dot=$('#dotHead');if(!dot)return;
+  dot.classList.toggle('on',on);
+  const text=on?'当前账号在线':'当前账号离线';
+  dot.setAttribute('aria-label',text);dot.title=text;
+}
 function renderAccounts(){
   const shown=visibleAccounts();
   for(const selector of ['#accountTop','#accountSettings']){
     const el=$(selector);el.replaceChildren();
+    const fixed=selector==='#accountTop';
     const list=shown.length?shown:[{id:selectedAccount,label:selectedAccount}];
-    for(const a of list){const o=document.createElement('option');o.value=a.id;o.textContent=String(a.label||a.id)+(a.logged_in?' · 在线':' · 未登录');el.appendChild(o)}
+    for(const a of list){
+      const o=document.createElement('option');o.value=a.id;
+      o.textContent=fixed?accountMenuLabel(a):String(a.label||a.id)+(a.logged_in?' · 在线':' · 未登录');
+      el.appendChild(o)
+    }
     el.value=shown.some(a=>a.id===selectedAccount)?selectedAccount:'';
   }
+  paintHeadDot();
   const a=accounts.find(x=>x.id===selectedAccount)||{label:selectedAccount};
   const phase=({ready:'就绪',idle:'',code_sent:'等待登录验证码',need_password:'等待两步密码',error:'需重新登录'})[a.phase]??String(a.phase||'');
   const stateText=a.logged_in?(a.paused?'已登录 · 已暂停':'已登录 · 运行中'):(a.error?String(a.error):'未登录');
@@ -7134,7 +7188,7 @@ function resetAccountCaches(){
   resetPersonaCenter();
   state={tg:{},logged_in:false,running:false,stats:{watched_groups:0,rules:0,hits:0}};
   autos=[];openedAutoIds.clear();persistAutoExpanded();autoStopBusy.clear();autoTestBusy.clear();autoReplayBusy.clear();autoReplayResults.clear();autoStopAllBusy=false;syncStopAllButton();closeIconPicker();signinGlobalDirty=false;signinGlobalBusy=false;$('#signinGlobalSave').disabled=false;$('#signinGlobalResult').textContent='';renderSigninGlobal();
-  allGroups=[];allRules=[];watchedGroups=[];ruleGroupSel.clear();groupView='all';groupBatch=false;groupSelected.clear();groupBusy=false;
+  allGroups=[];allRules=[];watchedGroups=[];ruleGroupSel.clear();groupView='all';groupBatch=false;groupSelected.clear();groupBusy=false;groupShown=15;
   Object.values(autoGroupSel).forEach(sel=>sel.clear());selectedAutoIds.clear();
   editingRule=null;editAuto=null;editAutoAccount=null;ruleEditAccount=null;tgPhase='idle';window._prevLoggedIn=null;if(typeof resetAIAssistant==='function')resetAIAssistant();
   logQ='';logKind='reply';resetLogOpenState();anomalySeq++;anomalies=[];anomalyBusyIds.clear();clearTimeout(logQtimer);$('#logQ').value='';$('#gSearch').value='';if($('#logKindMore'))$('#logKindMore').value='';document.querySelectorAll('#logSeg button').forEach(b=>b.classList.toggle('on',b.dataset.k==='reply'));
@@ -16155,8 +16209,7 @@ async function loadState(){
   const c=accountContext();
   try{
     const next=await api('/api/state',{_account:c});if(!isCurrentAccount(c))return;state=next;
-    const on=state.logged_in&&state.running;
-    $('#dotHead').classList.toggle('on',on);
+    paintHeadDot();
     renderFlood(state.flood);
     if(state.logged_in){
       $('#ovName').textContent=state.tg.me.name;
@@ -17412,7 +17465,8 @@ function btnPanelOut(){
 }
 
 // ---------- 群 ----------
-let allGroups=[], watchedGroups=[], groupView='all', groupBatch=false, groupSelected=new Set(), groupBusy=false;
+let allGroups=[], watchedGroups=[], groupView='all', groupBatch=false, groupSelected=new Set(), groupBusy=false, groupShown=15;
+const GROUP_PAGE=15;
 function mergedGroups(){
   const map=new Map();
   for(const g of allGroups||[])if(g&&g.chat_id!=null)map.set(String(g.chat_id),{...g,watched:Boolean(g.watched)});
@@ -17479,21 +17533,28 @@ function groupMemberText(value){
 function renderGroups(){
   updateGroupCounts();
   const q=String($('#gSearch')?.value||'').trim(), list=groupVisible(), c=accountContext();
-  $('#gAll').innerHTML=list.length?list.map(g=>`
+  const shown=Math.min(Math.max(1,groupShown),list.length), page=list.slice(0,shown);
+  const more=shown<list.length, moreLabel=shown<GROUP_PAGE*2?'查看更多':'加载全部';
+  $('#gAll').innerHTML=list.length?page.map(g=>`
     <div class="group-row${g.watched?' on':''}">
       ${groupBatch&&!g.watched?`<label class="group-check" title="选择这个群"><input type="checkbox" data-select-group="${esc(String(g.chat_id))}" ${groupSelected.has(String(g.chat_id))?'checked':''} aria-label="选择 ${esc(g.name||String(g.chat_id))}"></label>`:''}
       ${groupAvatarHTML(g,c)}
       <div class="grow"><div class="group-name">${esc(g.name||String(g.chat_id))}</div>
       ${groupMemberText(g.members)?'<div class="group-meta">'+esc(groupMemberText(g.members))+'</div>':''}</div>
       <button type="button" class="group-switch${g.watched?' on':''}" role="switch" aria-checked="${g.watched?'true':'false'}" aria-label="${g.watched?'取消监听':'加入监听'} ${esc(g.name||String(g.chat_id))}" ${g.watched?('data-remove-group="'+esc(String(g.chat_id))+'"'):('data-add-group="'+esc(String(g.chat_id))+'"')}><i></i></button>
-    </div>`).join(''):'<div class="empty empty-wf"><canvas class="wf-empty" aria-hidden="true"></canvas><span>'+esc(groupEmptyText(q))+'</span></div>';
+    </div>`).join('')+(more?`<button type="button" class="group-more" onclick="loadMoreGroups()">${moreLabel}</button>`:'') :'<div class="empty empty-wf"><canvas class="wf-empty" aria-hidden="true"></canvas><span>'+esc(groupEmptyText(q))+'</span></div>';
   renderGroupBatch();
+}
+function loadMoreGroups(){
+  const total=groupVisible().length;
+  groupShown=groupShown<GROUP_PAGE*2?Math.min(GROUP_PAGE*2,total):total;
+  renderGroups();
 }
 function setGroupView(view){
   if(!['all','watched','unwatched'].includes(view))return;
-  groupView=view; groupSelected.clear(); renderGroups();
+  groupView=view; groupSelected.clear(); groupShown=GROUP_PAGE; renderGroups();
 }
-function onGroupSearch(){groupSelected.clear();renderGroups();}
+function onGroupSearch(){groupSelected.clear();groupShown=GROUP_PAGE;renderGroups();}
 function toggleGroupBatch(){
   groupBatch=!groupBatch; groupSelected.clear(); renderGroups();
 }
@@ -18373,19 +18434,31 @@ async function bootstrap(){
   bootstrapTimer=setInterval(pollVisibleState,5000);
 }
 /* ---------- 功能演示轮播（总览卡 + 未登录首页共用） ---------- */
+const FEATURE_DEMO_VERSION=(()=>{try{const v=(document.querySelector('meta[name="tgp-version"]')||{}).content||'';return /^\d/.test(v)?v.replace(/^v/i,''):'dev'}catch(e){return 'dev'}})();
+const FEATURE_DEMO_COLLAPSED_KEY='tgp_feature_demo_collapsed:'+FEATURE_DEMO_VERSION;
+const FEATURE_DEMO_SEEN_KEY='tgp_feature_demo_seen:'+FEATURE_DEMO_VERSION;
 function mountFeatureDemo(card){
   if(!card||card.__demoMounted)return;
   const tabs=Array.from(card.querySelectorAll('.demo-tab'));
   const scenes=Array.from(card.querySelectorAll('.demo-scene'));
   if(!tabs.length||!scenes.length)return;
   card.__demoMounted=true;
+  const toggle=card.querySelector('.demo-collapse');
   const cmdEl=card.querySelector('.demo-cmd'), tagEl=card.querySelector('.demo-tag');
   const meta={signin:['POST /sign','定时签到'],water:['AUTO / CHAT','水群'],keep:['AUTO / WATCH','观看'],interact:['AUTO / INTERACT','互动']};
-  let current=0, timer=null, onScreen=true;
+  let current=0, timer=null, onScreen=true, collapsed=false;
+  if(card.id==='featureDemo'){
+    try{
+      const firstVisit=localStorage.getItem(FEATURE_DEMO_SEEN_KEY)==null;
+      const saved=localStorage.getItem(FEATURE_DEMO_COLLAPSED_KEY);
+      collapsed=saved!==null?saved==='1':!firstVisit;
+      if(firstVisit)localStorage.setItem(FEATURE_DEMO_SEEN_KEY,'1');
+    }catch(e){}
+  }
   function stop(){if(timer){clearInterval(timer);timer=null}}
   function start(){
     stop();
-    if(!onScreen||document.hidden)return;
+    if(collapsed||!onScreen||document.hidden)return;
     timer=setInterval(()=>setStep((current+1)%tabs.length,false),4500);
   }
   function setStep(index,restart){
@@ -18396,6 +18469,24 @@ function mountFeatureDemo(card){
     if(cmdEl&&meta[key])cmdEl.textContent=meta[key][0];
     if(tagEl&&meta[key])tagEl.textContent=meta[key][1];
     if(restart)start();
+  }
+  function paintCollapsed(){
+    card.classList.toggle('collapsed',collapsed);
+    if(toggle){
+      toggle.setAttribute('aria-expanded',collapsed?'false':'true');
+      toggle.setAttribute('aria-label',(collapsed?'展开':'收起')+'功能演示');
+      const txt=toggle.querySelector('.demo-collapse-text');
+      if(txt)txt.textContent=collapsed?'展开':'收起';
+    }
+    if(collapsed)stop();else start();
+  }
+  if(toggle){
+    toggle.addEventListener('click',function(e){
+      e.stopPropagation();
+      collapsed=!collapsed;
+      try{localStorage.setItem(FEATURE_DEMO_COLLAPSED_KEY,collapsed?'1':'0')}catch(err){}
+      paintCollapsed();
+    });
   }
   tabs.forEach((tab,i)=>tab.addEventListener('click',()=>setStep(i,true)));
   card.addEventListener('mouseenter',stop);
@@ -18410,13 +18501,14 @@ function mountFeatureDemo(card){
     if(document.hidden)stop();else if(onScreen)start();
   });
   setStep(0,false);
-  start();
+  paintCollapsed();
 }
 (function(){
   const main=document.getElementById('featureDemo');
   const host=document.getElementById('previewDemo');
   if(host&&main&&!host.dataset.built){
     host.innerHTML=main.innerHTML;
+    host.querySelectorAll('.demo-collapse').forEach(el=>el.remove());
     Array.from(host.querySelectorAll('[id]')).forEach(el=>el.removeAttribute('id'));
     host.dataset.built='1';
   }
@@ -19549,24 +19641,23 @@ body.cs-sheet-open{overflow:hidden}
 /* 顶栏账号选择：自绘触发器必须跟随像素 / 专注 / 手绘组件皮肤 */
 #accountTop+.cs-control.cs-header{max-width:160px;vertical-align:middle}
 #accountTop+.cs-control.cs-header .cs-trigger{
-  height:34px;min-height:34px;padding:0 8px 0 13px;gap:5px;border-radius:999px;
+  height:34px;min-height:34px;padding:0 13px;gap:5px;border-radius:999px;
   border:1px solid var(--hair2);background-color:var(--tg-track);
   background-image:linear-gradient(180deg,rgba(255,255,255,.12),rgba(0,0,0,.05));
   box-shadow:inset 0 1px 0 rgba(255,255,255,.18),inset 0 -1px 0 rgba(0,0,0,.16);
   color:var(--txt);font-size:12px;font-weight:600;line-height:1
 }
 #accountTop+.cs-control.cs-header .cs-value{font-size:12px;font-weight:600;line-height:1.2}
-#accountTop+.cs-control.cs-header .cs-chev{width:16px;height:16px;background:transparent;color:var(--sub);opacity:.8}
+#accountTop+.cs-control.cs-header .cs-chev{display:none}
 #accountTop+.cs-control.cs-header .cs-chev svg{width:11px;height:11px;stroke-width:2.2}
 html[data-component="focus"] #accountTop+.cs-control.cs-header .cs-trigger{
-  height:var(--focus-cap);min-height:var(--focus-cap);padding:0 9px 0 14px;border:0;border-radius:999px;
+  height:var(--focus-cap);min-height:var(--focus-cap);padding:0 14px;border:0;border-radius:999px;
   background-color:var(--panel);background-image:none;
   box-shadow:inset 0 1px 0 rgba(255,255,255,.10),0 0 0 1.5px rgba(12,15,20,.62),inset 0 0 0 1px rgba(255,255,255,.45);
   color:var(--txt);font-size:12px
 }
-html[data-component="focus"] #accountTop+.cs-control.cs-header .cs-chev{background:transparent;color:var(--txt);opacity:.55}
 html[data-component="sketch"] #accountTop+.cs-control.cs-header .cs-trigger{
-  --sk-ink:#221d16;height:var(--sk-chip);min-height:var(--sk-chip);padding:0 5px 0 10px;gap:4px;
+  --sk-ink:#221d16;height:var(--sk-chip);min-height:var(--sk-chip);padding:0 10px;gap:4px;
   border:2px solid var(--sk-ink);border-radius:9px 7px 11px 6px;
   background-color:transparent;
   background-image:repeating-linear-gradient(103deg,rgba(34,29,22,.05) 0 1px,transparent 1px 4px),radial-gradient(130% 130% at 28% 8%,#fdf8ea 0%,#f1e7d0 100%);
@@ -19574,21 +19665,18 @@ html[data-component="sketch"] #accountTop+.cs-control.cs-header .cs-trigger{
   box-shadow:3px 4px 0 1px rgba(26,26,26,.22);transform:rotate(-.7deg);filter:url(#sketchy-sm)
 }
 html[data-component="sketch"] #accountTop+.cs-control.cs-header .cs-trigger:active{transform:rotate(-.7deg) scale(.99)}
-html[data-component="sketch"] #accountTop+.cs-control.cs-header .cs-chev{width:14px;height:14px;background:transparent;color:inherit;opacity:.7}
-html[data-component="sketch"] #accountTop+.cs-control.cs-header .cs-chev svg{width:10px;height:10px}
 html[data-theme="dark"][data-component="sketch"] #accountTop+.cs-control.cs-header .cs-trigger{
   --sk-ink:#e9dfc7;background-image:repeating-linear-gradient(103deg,rgba(255,255,255,.05) 0 1px,transparent 1px 4px),radial-gradient(130% 130% at 28% 8%,#333842 0%,#21252d 100%);
   color:#f2ead8;box-shadow:3px 4px 0 1px rgba(0,0,0,.5)
 }
 @media(max-width:560px){
   #accountTop+.cs-control.cs-header{max-width:112px!important}
-  #accountTop+.cs-control.cs-header .cs-trigger{padding:0 5px 0 9px;font-size:11px}
+  #accountTop+.cs-control.cs-header .cs-trigger{padding:0 9px;font-size:11px}
   #accountTop+.cs-control.cs-header .cs-value{font-size:11px}
 }
 @media(max-width:390px){
   #accountTop+.cs-control.cs-header{max-width:78px!important}
-  #accountTop+.cs-control.cs-header .cs-trigger{padding:0 3px 0 7px;gap:2px}
-  #accountTop+.cs-control.cs-header .cs-chev{width:13px;height:13px}
+  #accountTop+.cs-control.cs-header .cs-trigger{padding:0 7px;gap:2px}
 }
 /* 顶栏宽度分配：Logo 与右侧操作固定，账号选择器先收缩并省略，退出按钮永不被顶出 */
 header{min-width:0}
@@ -19792,10 +19880,11 @@ header>.spacer{flex:1 1 0;min-width:0}
     }
     var trigger=control.querySelector('.cs-trigger');
     if(!trigger)return;
+    var fixed=cleanText(select.dataset.fixedLabel);
     var value=trigger.querySelector('.cs-value');
-    if(value)value.textContent=label;
+    if(value)value.textContent=fixed||label;
     trigger.disabled=select.disabled||!options.length;
-    trigger.setAttribute('aria-label',labelFor(select)+'，当前选择 '+label);
+    trigger.setAttribute('aria-label',fixed||labelFor(select)+'，当前选择 '+label);
     trigger.setAttribute('aria-expanded',activeSelect===select&&!sheetLayer.hidden?'true':'false');
   }
   function syncSelect(select){

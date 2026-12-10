@@ -1026,6 +1026,42 @@ def quota_progress(db, account_id: int, days: int, target_minutes: int) -> dict:
             "pct": min(100, int(watched * 100 / target_sec))}
 
 
+def quota_watch_plan(base_sec: int) -> int:
+    """quota 实际观看时长：在目标上随机多出 10 秒到 3 分钟，避免整分整秒太机械。"""
+    base = max(0, _as_int(base_sec))
+    if base <= 0:
+        return 0
+    return base + random.randint(10, 180)
+
+
+def quota_next_free_at(db, account_id: int, days: int, target_minutes: int,
+                       grace_sec: int = 60) -> int:
+    """累计观看已达标时，返回最早一条成功记录滚出窗口、重新需要观看的时间。
+
+    随机排期如果落在 quota 窗口内，会反复空跑并把下一次执行继续往后推，
+    最终可能跨过整个周期。这里按窗口内成功记录逐条释放，算出真正
+    重新缺时长的时刻，作为下一次检查时间。
+    """
+    days = max(1, min(90, _as_int(days, 14)))
+    target_sec = max(1, min(600, _as_int(target_minutes, 20))) * 60
+    rows = db.execute(
+        "SELECT finished_at, play_sec FROM emby_runs "
+        "WHERE account_id=? AND ok=1 AND finished_at>=? "
+        "ORDER BY finished_at ASC, id ASC",
+        (account_id, quota_since(days))).fetchall()
+    watched = sum(max(0, _as_int(row["play_sec"])) for row in rows)
+    if watched < target_sec:
+        return 0
+    need_release = watched - target_sec + 1
+    released = 0
+    for row in rows:
+        released += max(0, _as_int(row["play_sec"]))
+        if released >= need_release:
+            return max(_now() + grace_sec,
+                       _as_int(row["finished_at"]) + days * 86400 + grace_sec)
+    return _now() + grace_sec
+
+
 def next_run_offset_ms(days: float) -> int:
     """成功后的下次时间：天数设置只是上限，实际在「上限的 50% ~ 上限」之间随机。
 
@@ -2241,6 +2277,17 @@ def _finish(db, key: str, account: dict, job_id: int, result: dict, cfg: dict,
     if series_finished:
         steps.append({"name": "指定剧集已看完", "ok": True,
                       "detail": "最后一集没有下一集，任务将切回最新入库"})
+    if not probe and result.get("quota_full"):
+        # 额度已满不是一次观看成功：不写 0 秒运行记录、不刷新 last_run_at，
+        # 也不按随机间隔排期；直接把下次检查放到最早记录滚出窗口之后。
+        next_at = _as_int(result.get("quota_next_at")) or (now + 3600)
+        db.execute("UPDATE emby_accounts SET last_detail=?, next_run_at=?, retry_at=0, "
+                   "fail_count=0, circuit_until=0 WHERE id=?",
+                   ("本周期已达标，等待配额释放（下次 %s）" %
+                    time.strftime("%m-%d %H:%M", time.localtime(next_at)), next_at, account["id"]))
+        db.execute("DELETE FROM emby_jobs WHERE id=?", (job_id,))
+        db.commit()
+        return
     db.execute("INSERT INTO emby_runs(account_id,ok,msg,item,play_sec,bytes,steps_json,finished_at) "
                "VALUES(?,?,?,?,?,?,?,?)",
                (account["id"], 1 if ok else 0, msg, str(result.get("item") or "")[:120],
@@ -2500,19 +2547,34 @@ async def run_keepalive(db, account: dict, job_id: Optional[int] = None,
         dur = account_duration(account)
         duration_mode = dur["mode"]
         quota = None
+        quota_full = False
         if duration_mode == "quota":
             quota = quota_progress(db, account["id"], dur["quota_days"], dur["quota_minutes"])
             step("查看观看时长任务", True, "%d 天内已看 %.1f / %d 分钟" % (
                 quota["days"], quota["watched_sec"] / 60.0, quota["target_sec"] // 60))
-            if quota["remaining_sec"] <= 0 and not target_id:
+            quota_full = quota["remaining_sec"] <= 0
+            if quota_full and not target_id and not manual:
                 msg = "本周期已达标（%d 天累计 %.1f/%d 分钟），本次不重复观看" % (
                     quota["days"], quota["watched_sec"] / 60.0, quota["target_sec"] // 60)
                 step("已达标", True, msg)
                 return {"ok": True, "msg": msg, "steps": steps, "reason": "",
-                        "item": "", "play_sec": 0, "bytes": 0}
-            state["task_total_sec"] = int(quota["remaining_sec"])
-            state["task_target_sec"] = int(quota["remaining_sec"])
-            _set_live(key, job_id, plan_sec=state["task_total_sec"], watched_sec=0)
+                        "item": "", "play_sec": 0, "bytes": 0,
+                        "quota_full": True,
+                        "quota_next_at": quota_next_free_at(
+                            db, account["id"], dur["quota_days"], dur["quota_minutes"])}
+            # 手动执行按任务设置的完整时长观看，不按周期剩余时长折算；
+            # 自动任务按剩余时长观看。两者都在目标上随机多出 10 秒~3 分钟，
+            # 避免刚好卡在整分钟，例如 10 分钟目标实际看 10:10~13:00。
+            base_sec = quota["remaining_sec"] if quota["remaining_sec"] > 0 else (
+                quota["target_sec"] if (manual or target_id) else 0)
+            plan_sec = quota_watch_plan(base_sec)
+            if manual:
+                minute, second = divmod(plan_sec, 60)
+                step("手动执行", True, "按任务设置时长观看，本次目标 %d 分 %d 秒" % (
+                    minute, second))
+            state["task_total_sec"] = plan_sec
+            state["task_target_sec"] = plan_sec
+            _set_live(key, job_id, plan_sec=plan_sec, watched_sec=0)
 
         series_episode_cache = {}
 
@@ -3049,7 +3111,7 @@ async def run_keepalive(db, account: dict, job_id: Optional[int] = None,
         for seq in range(max_items):
             budget = None
             if duration_mode == "quota":
-                budget = int(quota["remaining_sec"]) - total_play if quota else None
+                budget = int(state.get("task_target_sec") or 0) - total_play
             elif state.get("task_target_sec"):
                 budget = int(state["task_target_sec"]) - total_play
             if target_id:
