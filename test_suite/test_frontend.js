@@ -53,6 +53,7 @@ const context=vm.createContext({console,Buffer,Date,JSON,String,Error,Promise,UR
   __setPc:v=>{pcAnswer=v},
   fetch(){throw new Error('测试禁止真实网络请求')},
   window:{confirm(message){calls.push(['confirm',message]);return false}},
+  sessionStorage:(()=>{const m=new Map();return {getItem:k=>m.has(String(k))?m.get(String(k)):null,setItem:(k,v)=>m.set(String(k),String(v)),removeItem:k=>m.delete(String(k)),clear:()=>m.clear()}})(),
   document:{querySelector:element,getElementById:id=>element('#'+id),body:{style:{}},createElement(){
     const node=element('#mock-node-'+(++nodeId));
     Object.defineProperty(node,'innerHTML',{get(){return ''},set(){throw new Error('备份名称和 metadata 必须用 textContent')}});
@@ -1541,7 +1542,7 @@ async function test(name,fn){
     assert(!form.includes('id="lkTarget"'));assert(form.includes('start=服务名-天数-Register_代码'));
     assert(form.includes('type="password"')&&form.includes('串行接力')&&form.includes('随机一条'));
     ex("selectedAccount='default';accountEpoch++;editAuto=null;editAutoAccount=null;cancelAutoEdit('link_register')");
-    assert.strictEqual(q('#lkAiFlock').checked,false);assert.strictEqual(q('#lkAiFlockMinutes').value,'5');assert.strictEqual(q('#lkAiFlockPrompt').value,ex('DEFAULT_REGISTRATION_AI_FLOCK_PROMPT'));assert.deepStrictEqual(['15','400','8000','600'].map((v,i)=>q('#lkAiFlock'+['ContextMessages','MessageChars','SkillChars','MaxTokens'][i]).value),['15','400','8000','600']);assert(ex('DEFAULT_REGISTRATION_AI_FLOCK_PROMPT').includes('NO_REPLY'));assert.strictEqual((html.match(/只输出聊天内容。<\/textarea>/g)||[]).length,3);
+    assert.strictEqual(q('#lkAiFlock').checked,false);assert.strictEqual(q('#lkAiFlockMinutes').value,'5');assert.strictEqual(q('#lkAiFlockPrompt').value,ex('DEFAULT_REGISTRATION_AI_FLOCK_PROMPT'));assert.deepStrictEqual(['15','400','8000','600'].map((v,i)=>q('#lkAiFlock'+['ContextMessages','MessageChars','SkillChars','MaxTokens'][i]).value),['15','400','8000','600']);assert(ex('DEFAULT_REGISTRATION_AI_FLOCK_PROMPT').includes('NO_REPLY'));assert.strictEqual((html.match(/只输出聊天内容。<\/textarea>/g)||[]).length,4);
     app.providerFixture=[{id:'0123456789abcdef',note:'AI',enabled:true},{id:'fedcba9876543210',note:'备用',enabled:true}];ex("aiProviders=providerFixture;registrationAIProviderSel.lk=new Set(['0123456789abcdef','fedcba9876543210'])");q('#lkAiFlock').checked=true;q('#lkAiFlockPrompt').value='注册成功人格';q('#lkAiFlockReaction').value='👍';
     q('#lkName').value='链接抢注';q('#lkButton').value='注册';
     q('#lkReady').value='已进入注册状态';q('#lkExisting').value='已有号';q('#lkSuccess').value='注册成功';q('#lkUser').value='测试用户';q('#lkSecret').value='测试安全码';
@@ -1622,15 +1623,51 @@ async function test(name,fn){
     assert.strictEqual(requests[0][0],'/api/autos/100');assert.strictEqual(requests[0][1].groups,'-100456');
     assert.strictEqual(requests[0][1].success_reply_delay,0);assert.strictEqual(requests[0][1].enabled,1);
   });
+  await test('白名单抢注只能选一个群，不填用户名安全码也能保存',async()=>{
+    const groupInput=html.match(/<input\b[^>]*id="wlGroup"[^>]*>/)[0];
+    assert(groupInput.includes('type="hidden"'));(function(){const m=html.match(/<input\b[^>]*id="wlGroupSearch"[^>]*>/);assert(m&&m[0].includes('oninput'))})();
+    assert(html.includes('id="wlGroupPicker"'));
+    ex("selectedAccount='default';accountEpoch++;cancelAutoEdit('whitelist_register')");
+    assert.strictEqual(q('#wlGroup').value,'');assert.strictEqual(q('#wlMode').value,'1');
+    assert.strictEqual(q('#wlButton').value,'白名单码');assert.strictEqual(q('#wlReady').value,'白名单激活码');
+    assert.strictEqual(q('#wlExisting').value,'需要您先拥有 Emby 账户');assert.strictEqual(q('#wlSuccess').value,'签出的白名单');
+    assert.strictEqual(q('#wlWait').value,'3');assert.strictEqual(q('#wlLimit').value,'4');assert.strictEqual(q('#wlTimeout').value,'30');
+    assert.strictEqual(ex("maskWhitelistLog('Example Server-Whitelist_AAAA1111')"),'***-Whitelist_****');assert.strictEqual(ex("maskWhitelistLog('普通文本')"),'普通文本');
+    q('#wlName').value='白名单任务';ex("registrationAIProviderSel.wl=new Set(['fedcba9876543210'])");q('#wlAiFlockReaction').value='👏';q('#wlAiFlockContextMessages').value='50';q('#wlAiFlockMessageChars').value='2000';q('#wlAiFlockSkillChars').value='200000';q('#wlAiFlockMaxTokens').value='8192';
+    const requests=[];app.api=async(p,o)=>{requests.push([p,JSON.parse(o.body)]);return {ok:true,id:101}};app.loadAutos=async()=>{};
+    await ex("saveAuto('whitelist_register')");assert.strictEqual(requests.length,0);assert.strictEqual(q('#toast').textContent,'请选择一个监听群');
+    q('#wlGroup').value='-100123';q('#wlBot').value='@fixed_bot';
+    await ex("saveAuto('whitelist_register')");
+    assert.strictEqual(requests.length,1);assert.strictEqual(requests[0][0],'/api/autos');
+    const body=requests[0][1];
+    assert.strictEqual(body.type,'whitelist_register');assert.strictEqual(body.groups,'-100123');assert.strictEqual(body.target,'@fixed_bot');
+    assert.strictEqual(body.existing_kw,'需要您先拥有 Emby 账户');assert.strictEqual(body.success_kw,'签出的白名单');
+    assert.strictEqual(body.link_mode,1);assert.strictEqual(body.link_limit,4);assert.strictEqual(body.link_wait,3);assert.strictEqual(body.result_timeout,30);
+    assert.strictEqual(body.ai_flock_provider_ids,'fedcba9876543210');assert.strictEqual(body.ai_flock_reaction,'👏');
+    assert.deepStrictEqual([body.ai_flock_context_messages,body.ai_flock_message_chars,body.ai_flock_skill_chars,body.ai_flock_max_tokens],[50,2000,200000,8192]);
+    assert(!('link_credential' in body));assert(!JSON.stringify(body).includes('test-secret'));
+  });
+  await test('白名单编辑回填单群Bot和零延迟，不请求账号接口',async()=>{
+    ex("selectedAccount='default';accountEpoch++;watchedGroups=[{chat_id:'-100456',name:'有效群'}];watchedGroupsLoaded=true;autos=[{id:101,type:'whitelist_register',name:'白名单',groups:'-100456',target:'@another_bot',btn_text:'兑换',button_mode:'script',keywords:'白名单激活码',existing_kw:'需要您先拥有 Emby 账户',success_kw:'签出的白名单',enabled:1,link_mode:0,link_limit:2,link_wait:5,success_reply_enabled:1,success_reply_text:'拿下',success_reply_delay:0}];editAutoItem(101)");
+    assert.strictEqual(q('#wlGroup').value,'-100456');assert.strictEqual(q('#wlBot').value,'@another_bot');
+    assert.strictEqual(q('#wlName').value,'白名单');assert.strictEqual(q('#wlButton').value,'兑换');
+    assert.strictEqual(q('#wlExisting').value,'需要您先拥有 Emby 账户');assert.strictEqual(q('#wlSuccess').value,'签出的白名单');
+    assert.strictEqual(q('#wlReplyDelay').value,'0');assert(!q('#wlReplyFields').classList.contains('hidden'));
+    const requests=[];app.api=async(p,o)=>{requests.push([p,JSON.parse(o.body)]);return {ok:true}};
+    await ex("saveAuto('whitelist_register')");assert.strictEqual(requests.length,1);
+    assert.strictEqual(requests[0][0],'/api/autos/101');assert.strictEqual(requests[0][1].groups,'-100456');
+    assert.strictEqual(requests[0][1].success_reply_delay,0);assert.strictEqual(requests[0][1].enabled,1);
+    assert(!('link_credential' in requests[0][1]));
+  });
   await test('三种注册成功水群限制控件范围一致，重置恢复默认且非法整数不请求',async()=>{
     const specs=[['ContextMessages','15','1','50'],['MessageChars','400','40','2000'],['SkillChars','8000','0','200000'],['MaxTokens','600','50','8192']];
-    for(const prefix of ['br','lk','cr'])for(const [suffix,def,min,max] of specs){const input=html.match(new RegExp('<input\\b[^>]*id="'+prefix+'AiFlock'+suffix+'"[^>]*>'))[0];for(const attr of ['value="'+def+'"','min="'+min+'"','max="'+max+'"','step="1"'])assert(input.includes(attr))}
-    let sent=0;app.api=async()=>{sent++;return {}};for(const [type,prefix] of [['button_register','br'],['link_register','lk'],['code_register','cr']]){ex("cancelAutoEdit('"+type+"')");q('#'+prefix+'AiFlockContextMessages').value='1.5';await ex("saveAuto('"+type+"')");assert(q('#toast').textContent.includes('整数'));assert.strictEqual(sent,0);ex("cancelAutoEdit('"+type+"')");assert.deepStrictEqual(specs.map(([suffix])=>q('#'+prefix+'AiFlock'+suffix).value),specs.map(x=>x[1]))}
+    for(const prefix of ['br','lk','cr','wl'])for(const [suffix,def,min,max] of specs){const input=html.match(new RegExp('<input\\b[^>]*id="'+prefix+'AiFlock'+suffix+'"[^>]*>'))[0];for(const attr of ['value="'+def+'"','min="'+min+'"','max="'+max+'"','step="1"'])assert(input.includes(attr))}
+    let sent=0;app.api=async()=>{sent++;return {}};for(const [type,prefix] of [['button_register','br'],['link_register','lk'],['code_register','cr'],['whitelist_register','wl']]){ex("cancelAutoEdit('"+type+"')");q('#'+prefix+'AiFlockContextMessages').value='1.5';await ex("saveAuto('"+type+"')");assert(q('#toast').textContent.includes('整数'));assert.strictEqual(sent,0);ex("cancelAutoEdit('"+type+"')");assert.deepStrictEqual(specs.map(([suffix])=>q('#'+prefix+'AiFlock'+suffix).value),specs.map(x=>x[1]))}
   });
   await test('四个AI水群表情选择器共享真实按钮并支持选择清除编辑重置',async()=>{
-    ex('renderAIFlockReactionPickers()');const fields=['waterAiJobReaction','brAiFlockReaction','lkAiFlockReaction','crAiFlockReaction'];for(const field of fields){const box=q('#'+field+'Picker');assert.strictEqual(box.children.length,ex('EMOJIS.length'));const first=box.children[0];assert.strictEqual(first.type,'button');assert.strictEqual(first.getAttribute('aria-pressed'),'false');assert(!first.attributes.onclick);ex(`toggleAIFlockReaction('${field}','👍')`);assert.strictEqual(q('#'+field).value,'👍');assert.strictEqual(first.getAttribute('aria-pressed'),'true');ex(`toggleAIFlockReaction('${field}','👍')`);assert.strictEqual(q('#'+field).value,'');assert.strictEqual(first.getAttribute('aria-pressed'),'false');q('#'+field).value='🧠';ex(`syncAIFlockReactionPicker('${field}')`);assert(!box.children.some(button=>button.getAttribute('aria-pressed')==='true'))}
+    ex('renderAIFlockReactionPickers()');const fields=['waterAiJobReaction','brAiFlockReaction','lkAiFlockReaction','crAiFlockReaction','wlAiFlockReaction'];for(const field of fields){const box=q('#'+field+'Picker');assert.strictEqual(box.children.length,ex('EMOJIS.length'));const first=box.children[0];assert.strictEqual(first.type,'button');assert.strictEqual(first.getAttribute('aria-pressed'),'false');assert(!first.attributes.onclick);ex(`toggleAIFlockReaction('${field}','👍')`);assert.strictEqual(q('#'+field).value,'👍');assert.strictEqual(first.getAttribute('aria-pressed'),'true');ex(`toggleAIFlockReaction('${field}','👍')`);assert.strictEqual(q('#'+field).value,'');assert.strictEqual(first.getAttribute('aria-pressed'),'false');q('#'+field).value='🧠';ex(`syncAIFlockReactionPicker('${field}')`);assert(!box.children.some(button=>button.getAttribute('aria-pressed')==='true'))}
     ex("setRegistrationAIFlock('br','','🔥');waterAIJobs=[{id:301,name:'表情任务',groups:'-1001',start_time:'09:00',end_time:'10:00',prompt:'',reaction:'👏'}];openWaterAIJobForm(301)");assert.strictEqual(q('#brAiFlockReaction').value,'🔥');assert(q('#brAiFlockReactionPicker').children.some(button=>button.dataset.reactionEmoji==='🔥'&&button.getAttribute('aria-pressed')==='true'));assert.strictEqual(q('#waterAiJobReaction').value,'👏');assert(q('#waterAiJobReactionPicker').children.some(button=>button.dataset.reactionEmoji==='👏'&&button.getAttribute('aria-pressed')==='true'));
-    ex("resetWaterAIJobForm();cancelAutoEdit('button_register');cancelAutoEdit('link_register');cancelAutoEdit('code_register')");for(const field of fields)assert.strictEqual(q('#'+field).value,'');assert(html.includes('.ai-flock-emojis button{min-width:44px!important;min-height:44px!important'));assert.strictEqual((html.match(/const EMOJIS=/g)||[]).length,1);for(const id of ['waterAiJobReactionPicker','brAiFlockReactionPicker','lkAiFlockReactionPicker','crAiFlockReactionPicker']){const fragment=html.slice(html.indexOf('id="'+id+'"'),html.indexOf('</div>',html.indexOf('id="'+id+'"')));assert(!fragment.includes('onclick='))}
+    ex("resetWaterAIJobForm();cancelAutoEdit('button_register');cancelAutoEdit('link_register');cancelAutoEdit('code_register');cancelAutoEdit('whitelist_register')");for(const field of fields)assert.strictEqual(q('#'+field).value,'');assert(html.includes('.ai-flock-emojis button{min-width:44px!important;min-height:44px!important'));assert.strictEqual((html.match(/const EMOJIS=/g)||[]).length,1);for(const id of ['waterAiJobReactionPicker','brAiFlockReactionPicker','lkAiFlockReactionPicker','crAiFlockReactionPicker','wlAiFlockReactionPicker']){const fragment=html.slice(html.indexOf('id="'+id+'"'),html.indexOf('</div>',html.indexOf('id="'+id+'"')));assert(!fragment.includes('onclick='))}
   });
   await test('结构化detail及Pydantic数组提取人话，不输出input或对象',async()=>{
     for(const [detail,want] of [[{message:'当前账号任务不存在',ids:[42],input:'mock-secret'},'当前账号任务不存在'],[[{msg:'Field required',input:'mock-secret',loc:['body','name']}],'请补齐必填项'],[[{msg:'Input should be a valid integer',input:'mock-secret'}],'请填写有效的整数']]){
@@ -2204,11 +2241,15 @@ async function test(name,fn){
     assert(html.includes("dur_min_sec:Math.max(1,Number($('#eDurMin').value)||3)*60"));
     assert(html.includes("quota_days:Math.max(1,Number($('#eQuotaDays').value)||14)"));
     assert(html.includes('拉流上限是这个任务自己的'),'账号表单要说明上限按任务设置');
+    assert(html.includes('max="3072"'),'拉流上限最高值要放宽到 3072');
+    assert(html.includes("cap.disabled=m!=='bytes'"),'按时长观看时应禁用流量上限输入');
+    assert(html.includes('只看时间不看流量'),'按时长观看要提示不看流量');
     // 全局设置只留并发、重试和总时间范围，不再有拉流上限 / 观看时长
     assert(!html.includes('id="kaCapCfg"'),'全局不应再有默认拉流上限');
     assert(!html.includes('id="kaDurMode"'),'全局不应再有观看时长设置');
     assert(html.includes("const body={concurrency:Number($('#kaConc').value)||1,retry_hours:Number($('#kaRetry').value)||4,"));
     assert(html.includes("return cap+'MB';"),'卡片直接显示任务自己的上限');
+    assert(html.includes("return '不限制（按时长）';"),'按时长任务卡片不应显示流量上限');
   });
   await test('观看保号支持搜索指定影片并手动观看',async()=>{
     const html=fs.readFileSync('web/index.html','utf8');
@@ -2544,6 +2585,57 @@ async function test(name,fn){
       app.window.confirm=()=>true;await ex('applyAISuggestion(601,0)');assert.deepStrictEqual(puts,[{...before,[field]:value}]);
     }
   });
+  await test('AI排障建议可逐条应用且已应用项保留',async()=>{
+    ex("resetAIAssistant();autos=[{...generated,id:92,name:'逐条应用',enabled:1}];openedAutoIds.add(92)");
+    const store=copy(ex('autos[0]')),puts=[];
+    app.api=async(p,o)=>{
+      if(p==='/api/ai/diagnose')return {ok:true,analysis:'逐条应用',suggestions:[{field:'button_delay',value:4,reason:'等待按钮'},{field:'result_timeout',value:60,reason:'等待回复'}],elapsed_ms:1};
+      if(p==='/api/autos'&&!(o&&o.method))return {autos:[copy(store)]};
+      if(p==='/api/autos/92'&&o&&o.method==='PUT'){const patch=JSON.parse(o.body);puts.push(patch);Object.assign(store,patch);return {ok:true}};
+      throw new Error('unexpected '+p);
+    };
+    app.window.confirm=()=>true;
+    await ex('diagnoseAuto(92)');
+    assert.strictEqual(ex('aiDiagnoses.get(92).suggestions.length'),2);
+    await ex('applyAISuggestion(92,0)');
+    assert.strictEqual(ex('aiDiagnoses.get(92).applied.size'),1);
+    let rows=q('#aiDiagActions92').children;
+    assert.strictEqual(rows[0].children[1].textContent,'已应用');assert.strictEqual(rows[0].children[1].disabled,true);
+    assert.strictEqual(rows[1].children[1].textContent,'应用此建议');assert.strictEqual(rows[1].children[1].disabled,false);
+    await ex('applyAISuggestion(92,1)');
+    assert.strictEqual(ex('aiDiagnoses.get(92).applied.size'),2);
+    rows=q('#aiDiagActions92').children;
+    assert.strictEqual(rows[1].children[1].textContent,'已应用');assert.strictEqual(rows[1].children[1].disabled,true);
+    assert(q('#aiDiagActions92').children.slice(0,3).some(x=>String(x.textContent).includes('以上建议已全部应用')));
+    assert.strictEqual(puts.length,2);assert.strictEqual(puts[1].button_delay,4);assert.strictEqual(puts[1].result_timeout,60);
+  });
+  await test('AI排障结果在关闭任务卡或刷新后可恢复并继续应用',async()=>{
+    ex("resetAIAssistant();autos=[{...generated,id:93,name:'恢复排障',enabled:1}];openedAutoIds.add(93)");
+    const store=copy(ex('autos[0]')),puts=[];
+    app.api=async(p,o)=>{
+      if(p==='/api/ai/diagnose')return {ok:true,analysis:'恢复分析',suggestions:[{field:'button_delay',value:4,reason:'等待按钮'},{field:'result_timeout',value:60,reason:'等待回复'}],elapsed_ms:1,chat_id:'chat-93'};
+      if(p==='/api/autos'&&!(o&&o.method))return {autos:[copy(store)]};
+      if(p==='/api/autos/93'&&o&&o.method==='PUT'){const patch=JSON.parse(o.body);puts.push(patch);Object.assign(store,patch);return {ok:true}};
+      throw new Error('unexpected '+p);
+    };
+    app.window.confirm=()=>true;
+    await ex('diagnoseAuto(93)');
+    await ex('applyAISuggestion(93,0)');
+    ex('aiDiagnoses.clear();renderDiagnosisUI(93)');
+    assert.strictEqual(ex('aiDiagnoses.get(93).applied.has(0)'),true);
+    let rows=q('#aiDiagActions93').children;
+    assert.strictEqual(rows[0].children[1].textContent,'已应用');
+    assert.strictEqual(rows[1].children[1].textContent,'应用此建议');
+    await ex('applyAISuggestion(93,1)');
+    assert.strictEqual(ex('aiDiagnoses.get(93).applied.size'),2);
+    assert.strictEqual(puts.length,2);
+  });
+  await test('AI排障结果恢复后发现任务已改会提示并禁用应用',async()=>{
+    ex("autos[0].command='/changed';aiDiagnoses.clear();renderDiagnosisUI(93)");
+    const rows=q('#aiDiagActions93').children;
+    assert(String(rows[0].textContent).includes('任务配置已变化'));
+    assert.strictEqual(rows[2].children[1].disabled,true);
+  });
   await test('AI 直接保存草稿白名单保留结果等待且不携带运行状态',async()=>{
     ex('resetAIAssistant();aiDraft={account:accountContext(),draft:resultTask}');let sent=[];app.window.confirm=()=>true;app.api=async(p,o)=>{sent.push([p,JSON.parse(o.body)]);return {}};
     await ex('saveAIDraft()');assert.strictEqual(sent.length,1);assert.strictEqual(sent[0][0],'/api/autos');assert.strictEqual(sent[0][1].result_delay,0);assert.strictEqual(sent[0][1].result_timeout,300);assert.strictEqual(sent[0][1].enabled,0);assert(!('last_result' in sent[0][1])&&!('status' in sent[0][1]));
@@ -2656,7 +2748,7 @@ async function test(name,fn){
   await test('显式API全失效阻止水群注册学习保存，混合引用只保存有效项',async()=>{
     app.validProviders=[{id:'1111111111111111',note:'有效',enabled:true}];ex("selectedAccount='explicit-provider';accountEpoch++;aiProviders=validProviders;aiProvidersLoaded=true;watchedGroups=[{chat_id:'-1001',name:'群'}];watchedGroupsLoaded=true;staleReferenceNoticeShown=false;waterAIJobs=[{id:401,name:'全失效',enabled:0,groups:'-1001',start_time:'09:00',end_time:'10:00',prompt:'',provider_ids:'3333333333333333'}];openWaterAIJobForm(401)");assert(ex('waterAIJobProviderExplicit'));assert.strictEqual(ex('waterAIJobProviderSel.size'),0);let requests=[];app.api=async(p,o)=>{requests.push([p,o]);return {ok:true}};app.loadWaterAIJobs=async()=>{};await ex('saveWaterAIJob()');assert.strictEqual(requests.length,0);assert.strictEqual(q('#toast').textContent,'原 API 已失效，请重新选择至少一个已启用 API');
     ex("waterAIJobs=[{id:402,name:'混合',enabled:0,groups:'-1001',start_time:'09:00',end_time:'10:00',prompt:'',provider_ids:'3333333333333333,1111111111111111'}];openWaterAIJobForm(402)");await ex('saveWaterAIJob()');assert.strictEqual(lastBody(requests).provider_ids,'1111111111111111');ex("openWaterAIJobForm();waterAIJobGroupSel=new Set(['-1001'])");q('#waterAiJobName').value='全部线路';q('#waterAiJobStart').value='10:00';q('#waterAiJobEnd').value='11:00';await ex('saveWaterAIJob()');assert.strictEqual(lastBody(requests).provider_ids,'');assert.strictEqual(ex('waterAIJobProviderExplicit'),false);
-    let sent=0;app.api=async()=>{sent++;return {id:500}};for(const [type,prefix] of [['button_register','br'],['link_register','lk'],['code_register','cr']]){ex("cancelAutoEdit('"+type+"');setRegistrationAIFlock('"+prefix+"','3333333333333333','')");assert(ex('registrationAIProviderExplicit.'+prefix));await ex("saveAuto('"+type+"')");assert.strictEqual(sent,0);assert.strictEqual(q('#toast').textContent,'原 API 已失效，请重新选择至少一个已启用 API')}
+    let sent=0;app.api=async()=>{sent++;return {id:500}};for(const [type,prefix] of [['button_register','br'],['link_register','lk'],['code_register','cr'],['whitelist_register','wl']]){ex("cancelAutoEdit('"+type+"');setRegistrationAIFlock('"+prefix+"','3333333333333333','')");assert(ex('registrationAIProviderExplicit.'+prefix));if(type==='whitelist_register'){q('#wlName').value='白名单';q('#wlGroup').value='-1001';q('#wlBot').value='@testbot';q('#wlButton').value='白名单码';q('#wlReady').value='白名单激活码';q('#wlSuccess').value='签出的白名单'}await ex("saveAuto('"+type+"')");assert.strictEqual(sent,0);assert.strictEqual(q('#toast').textContent,'原 API 已失效，请重新选择至少一个已启用 API')}
     ex("cancelAutoEdit('link_register');setRegistrationAIFlock('lk','3333333333333333,1111111111111111','')");q('#lkName').value='混合注册';q('#lkButton').value='注册';q('#lkReady').value='准备';q('#lkSuccess').value='成功';q('#lkUser').value='user';q('#lkSecret').value='secret';requests=[];app.api=async(p,o)=>{requests.push([p,o]);return {id:501}};app.loadAutos=async()=>{};await ex("saveAuto('link_register')");assert.strictEqual(firstBody(requests).ai_flock_provider_ids,'1111111111111111');ex("cancelAutoEdit('button_register')");q('#brName').value='全部注册';q('#brUser').value='user';q('#brSecret').value='secret';requests=[];await ex("saveAuto('button_register')");assert.strictEqual(firstBody(requests).ai_flock_provider_ids,'');assert.strictEqual(ex('registrationAIProviderExplicit.br'),false);
     app.loadFlockSkill=realSkillLoader;app.api=async()=>({flock_learning_provider_ids:'3333333333333333'});await ex('loadFlockSkill()');assert(ex('waterAISkillProviderExplicit'));assert.strictEqual(ex('waterAISkillProviderSel.size'),0);sent=0;app.api=async()=>{sent++;return {ok:true}};await ex('saveFlockSkill()');assert.strictEqual(sent,0);assert.strictEqual(q('#toast').textContent,'原 API 已失效，请重新选择至少一个已启用 API');app.api=async()=>({flock_learning_provider_ids:'3333333333333333,1111111111111111'});app.loadFlockSkill=realSkillLoader;await ex('loadFlockSkill()');requests=[];app.api=async(p,o)=>{requests.push([p,o]);return {ok:true}};app.loadFlockSkill=async()=>{};await ex('saveFlockSkill()');assert.strictEqual(firstBody(requests).flock_learning_provider_ids,'1111111111111111');ex('resetFlockSkillForm()');requests=[];await ex('saveFlockSkill()');assert.strictEqual(firstBody(requests).flock_learning_provider_ids,'');assert.strictEqual(ex('waterAISkillProviderExplicit'),false);
   });
@@ -2742,15 +2834,15 @@ async function test(name,fn){
     ex("selectedAccount='study-a';accountEpoch++;waterAISkillBusy=false");app.loadFlockSkill=async()=>{};const sent=[];app.api=async(p,o)=>{sent.push([p,o]);return {ok:true}};q('#waterAiStudyFile').files=[{name:'study.md',size:12}];ex('readStudyFile()');readers.at(-1).complete('# 群内氛围');app.window.confirm=()=>true;await ex('importStudy()');assert.strictEqual(sent[0][0],'/api/ai/flock/study/import');assert.strictEqual(sent[0][1].body,'# 群内氛围');assert(q('#waterAiStudyImport').disabled);
     let request;app.fetch=async(p,o)=>{request=[p,o];return {ok:true,status:200,blob:async()=>new Blob(['# 群内氛围'])}};await ex('exportStudy()');assert.strictEqual(request[0],'/api/ai/flock/study/export');assert.strictEqual(request[1].headers['X-Account-ID'],'study-a');assert.strictEqual(downloaded.at(-1).download,'study.md');
   });
-  await test('四个水群编辑器明确引用study和knowledge且预算往返准确',async()=>{
-    assert.strictEqual((html.match(/study\.md \+ knowledge\.md \+ friends\.md 引用预算（0 不引用）/g)||[]).length,4);assert.strictEqual((html.match(/三份文件引用无上限/g)||[]).length,4);assert.strictEqual((html.match(/按需引用三份文件/g)||[]).length,4);
+  await test('五个水群编辑器明确引用study和knowledge且预算往返准确',async()=>{
+    assert.strictEqual((html.match(/study\.md \+ knowledge\.md \+ friends\.md 引用预算（0 不引用）/g)||[]).length,5);assert.strictEqual((html.match(/三份文件引用无上限/g)||[]).length,5);assert.strictEqual((html.match(/按需引用三份文件/g)||[]).length,5);
     assert.strictEqual(ex('taskConfig({ai_flock_knowledge_chars:-1}).ai_flock_knowledge_chars'),-1);assert.notStrictEqual(ex('taskFingerprint({ai_flock_knowledge_chars:-1})'),ex('taskFingerprint({ai_flock_knowledge_chars:0})'));
-    for(const prefix of ['waterAiJob','brAiFlock','lkAiFlock','crAiFlock']){assert(html.includes('id="'+prefix+'KnowledgeOnDemand"'));ex("setIntegerFields('"+prefix+"',{},AI_FLOCK_LIMIT_SPECS)");q('#'+prefix+'KnowledgeChars').value='4567';q('#'+prefix+'KnowledgeUnlimited').checked=true;ex("syncKnowledgeLimit('"+prefix+"')");assert(q('#'+prefix+'KnowledgeChars').disabled);assert.strictEqual(ex("readIntegerFields('"+prefix+"',AI_FLOCK_LIMIT_SPECS).knowledge_chars"),-1);q('#'+prefix+'KnowledgeUnlimited').checked=false;ex("syncKnowledgeLimit('"+prefix+"')");assert.strictEqual(ex("readIntegerFields('"+prefix+"',AI_FLOCK_LIMIT_SPECS).knowledge_chars"),4567);ex("setIntegerFields('"+prefix+"',{knowledge_chars:-1},AI_FLOCK_LIMIT_SPECS)");assert(q('#'+prefix+'KnowledgeUnlimited').checked);ex("setIntegerFields('"+prefix+"',{},AI_FLOCK_LIMIT_SPECS)");assert(!q('#'+prefix+'KnowledgeUnlimited').checked);assert.strictEqual(q('#'+prefix+'KnowledgeChars').value,'2000')}
+    for(const prefix of ['waterAiJob','brAiFlock','lkAiFlock','crAiFlock','wlAiFlock']){assert(html.includes('id="'+prefix+'KnowledgeOnDemand"'));ex("setIntegerFields('"+prefix+"',{},AI_FLOCK_LIMIT_SPECS)");q('#'+prefix+'KnowledgeChars').value='4567';q('#'+prefix+'KnowledgeUnlimited').checked=true;ex("syncKnowledgeLimit('"+prefix+"')");assert(q('#'+prefix+'KnowledgeChars').disabled);assert.strictEqual(ex("readIntegerFields('"+prefix+"',AI_FLOCK_LIMIT_SPECS).knowledge_chars"),-1);q('#'+prefix+'KnowledgeUnlimited').checked=false;ex("syncKnowledgeLimit('"+prefix+"')");assert.strictEqual(ex("readIntegerFields('"+prefix+"',AI_FLOCK_LIMIT_SPECS).knowledge_chars"),4567);ex("setIntegerFields('"+prefix+"',{knowledge_chars:-1},AI_FLOCK_LIMIT_SPECS)");assert(q('#'+prefix+'KnowledgeUnlimited').checked);ex("setIntegerFields('"+prefix+"',{},AI_FLOCK_LIMIT_SPECS)");assert(!q('#'+prefix+'KnowledgeUnlimited').checked);assert.strictEqual(q('#'+prefix+'KnowledgeChars').value,'2000')}
   });
-  await test('四个水群编辑器按需知识开关独立保存回填和重置',async()=>{
+  await test('五个水群编辑器按需知识开关独立保存回填和重置',async()=>{
     const models={waterAiJob:'waterAIJobPayload',brAiFlock:null};
     ex("selectedAccount='demand';accountEpoch++;watchedGroups=[{chat_id:'-1001',name:'群'}];aiProviders=[{id:'0123456789abcdef',enabled:true}];waterAIJobs=[{id:88,name:'按需任务',enabled:1,groups:'-1001',start_time:'09:00',end_time:'10:00',prompt:'聊',provider_ids:'0123456789abcdef',knowledge_on_demand:1}];openWaterAIJobForm(88)");assert(q('#waterAiJobKnowledgeOnDemand').checked);assert.strictEqual(JSON.parse(JSON.stringify(ex('waterAIJobPayload(waterAIJobs[0])'))).knowledge_on_demand,1);ex('resetWaterAIJobForm()');assert(!q('#waterAiJobKnowledgeOnDemand').checked);
-    for(const [type,prefix] of [['button_register','br'],['link_register','lk'],['code_register','cr']]){ex("selectedAccount='auto-"+type+"';accountEpoch++;resetAccountCaches();openAutoForm('"+type+"')");assert(!q('#'+prefix+'AiFlockKnowledgeOnDemand').checked);q('#'+prefix+'AiFlockKnowledgeOnDemand').checked=true;q('#'+prefix+'AiFlock').checked=true;q('#'+prefix+'AiFlockKnowledgeChars').value='500';ex("closeAutoForm('"+type+"');openAutoForm('"+type+"')");assert(!q('#'+prefix+'AiFlockKnowledgeOnDemand').checked)}
+    for(const [type,prefix] of [['button_register','br'],['link_register','lk'],['code_register','cr'],['whitelist_register','wl']]){ex("selectedAccount='auto-"+type+"';accountEpoch++;resetAccountCaches();openAutoForm('"+type+"')");assert(!q('#'+prefix+'AiFlockKnowledgeOnDemand').checked);q('#'+prefix+'AiFlockKnowledgeOnDemand').checked=true;q('#'+prefix+'AiFlock').checked=true;q('#'+prefix+'AiFlockKnowledgeChars').value='500';ex("closeAutoForm('"+type+"');openAutoForm('"+type+"')");assert(!q('#'+prefix+'AiFlockKnowledgeOnDemand').checked)}
   });
   await test('知识编辑默认收起，点击展开不聚焦，收起留草稿且保存后收起',async()=>{
     assert(html.includes('id="knowledgeEditFields" class="hidden"'));const textarea=html.match(/<textarea\b[^>]*id="knowledgeEditor"[^>]*>/)[0];assert(!textarea.includes('autofocus'));
@@ -4027,7 +4119,7 @@ async function test(name,fn){
   });
   await test('原生选择框全部接入自绘智能选择器',async()=>{
     const selects=(html.match(/<select\b/g)||[]).length;
-    assert.strictEqual(selects,62,'页面原生 select 应包含消息草稿、统一执行规则、MiniApp 与网页签到环境预设，共 62 个');
+    assert.strictEqual(selects,64,'页面原生 select 应包含消息草稿、统一执行规则、MiniApp 与网页签到环境预设，共 64 个');
     assert(html.includes('<style id="cs-select-styles">'),'缺少自绘选择器样式');
     assert(html.includes('.cs-native{position:absolute!important'),'原生 select 必须视觉隐藏但保留表单值');
     assert(html.includes('var FORCE_SHEET=new Set(['),'动态数据类 select 必须强制走底部面板');

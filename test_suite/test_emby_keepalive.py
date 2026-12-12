@@ -537,6 +537,22 @@ class DurationTests(unittest.TestCase):
         sec = ka.target_play_sec("bytes", {}, 120, 0, 400 * 1024 * 1024)
         self.assertEqual(sec, 116)
 
+    def test_time_mode_budget_accounts_for_readahead(self):
+        # 1MB/s 看 1200 秒，另加 25 秒读前缓冲、10 秒余量和 4MB 兜底
+        need = ka.time_budget_bytes(1200, 1000000)
+        self.assertGreater(need, 1200 * 1000000)
+        self.assertGreaterEqual(need, int((1200 + 25 + 10) * 1000000))
+
+    def test_time_modes_ignore_traffic_cap(self):
+        # 固定时间随机：20MB 只够约 20 秒，但时间模式不能被它截断
+        sec = ka.target_play_sec("range", {"dur_min_sec": 600, "dur_max_sec": 900},
+                                 3600, 8 * 1000 * 1000, 20 * 1024 * 1024)
+        self.assertTrue(600 <= sec <= 900, sec)
+        # 周期累计：剩余 20 分钟，同样不受流量上限影响
+        sec = ka.target_play_sec("quota", {"quota_minutes": 20}, 3600,
+                                 8 * 1000 * 1000, 20 * 1024 * 1024, remaining_sec=1200)
+        self.assertEqual(sec, 1200)
+
     def test_quota_progress_window(self):
         db = make_db()
         account = account_row(db)
@@ -566,17 +582,20 @@ class DurationTests(unittest.TestCase):
 
     def test_cap_is_per_account(self):
         db = make_db()
-        big = account_row(db, name="大流量", stream_cap_mb=1024)
+        big = account_row(db, name="大流量", stream_cap_mb=3072)
         small = account_row(db, name="小流量", stream_cap_mb=300)
-        self.assertEqual(ka.effective_cap_mb(big), 1024)
+        self.assertEqual(ka.effective_cap_mb(big), 3072)
         self.assertEqual(ka.effective_cap_mb(small), 300)
         listed = {a["name"]: a for a in ka.list_accounts(db)}
-        self.assertEqual(listed["大流量"]["cap_mb_effective"], 1024)
+        self.assertEqual(listed["大流量"]["cap_mb_effective"], 3072)
         self.assertEqual(listed["小流量"]["cap_mb_effective"], 300)
         self.assertIn("quota", listed["大流量"])
         # 空值 / 0 落到默认 400，不再有“跟随全局”
         ka.update_account(db, small["id"], {"stream_cap_mb": 0})
         self.assertEqual(ka.effective_cap_mb(ka.get_account(db, small["id"])), 400)
+        # 上限已放宽到 3072，再大仍收紧到 3072
+        ka.update_account(db, big["id"], {"stream_cap_mb": 9999})
+        self.assertEqual(ka.effective_cap_mb(ka.get_account(db, big["id"])), 3072)
 
     def test_old_global_config_migrates_into_each_account_once(self):
         db = make_db()
@@ -718,6 +737,20 @@ class QuotaRunTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row["last_result"], "success")
         self.assertIn("等待配额释放", row["last_detail"])
         self.assertEqual(db.execute("SELECT COUNT(*) FROM emby_runs").fetchone()[0], 0)
+
+    def test_quota_full_finish_marks_never_watched_account(self):
+        db = make_db()
+        account = account_row(db, duration_mode="quota", quota_days=28,
+                              quota_minutes=10)
+        next_at = int(time.time()) + 12345
+        ka._finish(db, "test", account, 0, {
+            "ok": True, "msg": "本周期已达标，本次不重复观看", "steps": [],
+            "quota_full": True, "quota_next_at": next_at}, ka.get_config(db), None)
+        row = ka.get_account(db, account["id"])
+        self.assertEqual(row["next_run_at"], next_at)
+        self.assertEqual(row["last_run_at"], 0)
+        self.assertEqual(row["last_result"], "quota")
+        self.assertIn("等待配额释放", row["last_detail"])
 
     async def test_single_run_still_capped_by_runtime(self):
         account = account_row(self.db, duration_mode="range", dur_min_sec=600,
@@ -1098,7 +1131,8 @@ class WatchWindowTests(unittest.IsolatedAsyncioTestCase):
     async def test_tick_outside_window_delays_auto_schedule(self):
         account = account_row(self.db)
         ts = int(datetime(2026, 12, 4, 7, 0).timestamp())
-        self.db.execute("UPDATE emby_accounts SET next_run_at=? WHERE id=?", (ts - 10, account["id"]))
+        self.db.execute("UPDATE emby_accounts SET next_run_at=?, last_run_at=? WHERE id=?",
+                        (ts - 10, ts - 86400, account["id"]))
         self.db.commit()
         ka.save_config(self.db, {"window_enabled": 1, "window_start": "01:00", "window_end": "06:00"})
         with patch.object(ka, "_now", return_value=ts):
@@ -1113,7 +1147,8 @@ class WatchWindowTests(unittest.IsolatedAsyncioTestCase):
         now = int(datetime(2026, 12, 5, 9, 51).timestamp())
         future = int(datetime(2026, 12, 9, 21, 12).timestamp())
         inside = int(datetime(2026, 12, 6, 5, 13).timestamp())
-        self.db.execute("UPDATE emby_accounts SET next_run_at=? WHERE id=?", (future, account["id"]))
+        self.db.execute("UPDATE emby_accounts SET next_run_at=?, last_run_at=? WHERE id=?",
+                        (future, now - 86400, account["id"]))
         self.db.commit()
         with patch.object(ka, "_now", return_value=now):
             ka.save_config(self.db, {"window_enabled": 1, "window_start": "01:00", "window_end": "06:00"})
@@ -1134,7 +1169,8 @@ class WatchWindowTests(unittest.IsolatedAsyncioTestCase):
         account = account_row(self.db)
         now = int(datetime(2026, 12, 5, 21, 15).timestamp())
         start = int(datetime(2026, 12, 6, 1, 0).timestamp())
-        self.db.execute("UPDATE emby_accounts SET next_run_at=? WHERE id=?", (start, account["id"]))
+        self.db.execute("UPDATE emby_accounts SET next_run_at=?, last_run_at=? WHERE id=?",
+                        (start, now - 86400, account["id"]))
         self.db.commit()
         with patch.object(ka, "_now", return_value=now):
             ka.save_config(self.db, {"window_enabled": 1, "window_start": "01:00", "window_end": "06:00"})
@@ -1150,7 +1186,8 @@ class WatchWindowTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(ka, "_now", return_value=now):
             ka.save_config(self.db, {"window_enabled": 1, "window_start": "01:00", "window_end": "06:00"})
             # 写入测试排期放在 save_config 之后，让被测的 tick 负责重排。
-            self.db.execute("UPDATE emby_accounts SET next_run_at=? WHERE id=?", (future, account["id"]))
+            self.db.execute("UPDATE emby_accounts SET next_run_at=?, last_run_at=? WHERE id=?",
+                            (future, now - 86400, account["id"]))
             self.db.commit()
             await ka.tick(self.db, "test-window-future")
         row = ka.get_account(self.db, account["id"])
@@ -1189,16 +1226,83 @@ class WatchWindowTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(job)
         self.assertEqual(job["status"], "running")
 
-    async def test_advance_outside_window_keeps_auto_job_waiting(self):
+    async def test_advance_outside_window_keeps_watched_auto_job_waiting(self):
         account = account_row(self.db)
+        ts = int(datetime(2026, 12, 4, 7, 0).timestamp())
+        self.db.execute("UPDATE emby_accounts SET last_run_at=? WHERE id=?",
+                        (ts - 86400, account["id"]))
+        self.db.commit()
         ka.enqueue(self.db, account["id"], "auto")
         ka.save_config(self.db, {"window_enabled": 1, "window_start": "01:00", "window_end": "06:00"})
-        ts = int(datetime(2026, 12, 4, 7, 0).timestamp())
         with patch.object(ka, "_now", return_value=ts):
             await ka.advance(self.db, "test-window-advance")
         row = self.db.execute("SELECT status FROM emby_jobs WHERE account_id=?",
                               (account["id"],)).fetchone()
         self.assertEqual(row["status"], "waiting")
+
+    async def test_advance_outside_window_starts_first_run_auto_job(self):
+        account = account_row(self.db)
+        ka.enqueue(self.db, account["id"], "auto")
+        ka.save_config(self.db, {"window_enabled": 1, "window_start": "01:00", "window_end": "06:00"})
+        ts = int(datetime(2026, 12, 4, 7, 0).timestamp())
+        with patch.object(ka, "_now", return_value=ts), \
+                patch.object(ka, "_run_job", AsyncMock()):
+            await ka.advance(self.db, "test-window-first-run")
+        row = self.db.execute("SELECT status FROM emby_jobs WHERE account_id=?",
+                              (account["id"],)).fetchone()
+        self.assertEqual(row["status"], "running")
+
+    async def test_new_account_first_run_ignores_window(self):
+        account = account_row(self.db)
+        ts = int(datetime(2026, 12, 4, 7, 0).timestamp())
+        ka.save_config(self.db, {"window_enabled": 1, "window_start": "01:00", "window_end": "06:00"})
+        self.db.execute("UPDATE emby_accounts SET next_run_at=? WHERE id=?", (ts - 1, account["id"]))
+        self.db.commit()
+        with patch.object(ka, "_now", return_value=ts), \
+                patch.object(ka, "_run_job", AsyncMock()):
+            await ka.tick(self.db, "test-first-run-outside")
+        job = self.db.execute("SELECT status FROM emby_jobs WHERE account_id=?",
+                              (account["id"],)).fetchone()
+        self.assertIsNotNone(job)
+        self.assertEqual(job["status"], "running")
+
+    def test_new_account_first_watch_is_scheduled_within_three_minutes(self):
+        now = int(datetime(2026, 12, 5, 9, 51).timestamp())
+        with patch.object(ka, "_now", return_value=now):
+            account = account_row(self.db)
+        self.assertGreaterEqual(account["next_run_at"], now)
+        self.assertLessEqual(account["next_run_at"], now + ka.FIRST_RUN_SPREAD_SEC)
+        with patch.object(ka, "_now", return_value=now):
+            disabled = account_row(self.db, name="停用任务", enabled=0)
+        self.assertEqual(disabled["next_run_at"], 0)
+
+    def test_never_run_future_schedule_is_promoted_within_three_minutes(self):
+        account = account_row(self.db)
+        now = int(datetime(2026, 12, 5, 9, 51).timestamp())
+        future = now + 86400
+        self.db.execute("UPDATE emby_accounts SET next_run_at=? WHERE id=?", (future, account["id"]))
+        self.db.commit()
+        with patch.object(ka, "_now", return_value=now):
+            changed = ka.reschedule_outside_window(
+                self.db, {"window_enabled": 1, "window_start": "01:00", "window_end": "06:00"})
+        row = ka.get_account(self.db, account["id"])
+        self.assertGreaterEqual(changed, 1)
+        self.assertGreaterEqual(row["next_run_at"], now)
+        self.assertLessEqual(row["next_run_at"], now + ka.FIRST_RUN_SPREAD_SEC)
+
+    def test_quota_full_never_run_account_is_not_promoted(self):
+        account = account_row(self.db)
+        now = int(datetime(2026, 12, 5, 9, 51).timestamp())
+        future = now + 86400
+        self.db.execute("UPDATE emby_accounts SET next_run_at=?, last_result='quota' WHERE id=?",
+                        (future, account["id"]))
+        self.db.commit()
+        with patch.object(ka, "_now", return_value=now):
+            changed = ka.reschedule_outside_window(
+                self.db, {"window_enabled": 1, "window_start": "01:00", "window_end": "06:00"})
+        row = ka.get_account(self.db, account["id"])
+        self.assertEqual(changed, 0)
+        self.assertEqual(row["next_run_at"], future)
 
 
 class PlaybackInfoTests(unittest.IsolatedAsyncioTestCase):

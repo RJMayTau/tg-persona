@@ -41,14 +41,14 @@
 | 共享图标库 | `app/icon_library.py` | 任务图标、图标库 |
 | CF 验证环境 | `app/cf_signin.py` | 网页/小程序签到的 Chrome/Playwright、Turnstile |
 | 观看保号、保活中心 | `app/emby_keepalive.py` | Emby 观看任务与保活状态 |
-| 抢注册 | `scheduled_register` / `link_register` / `button_register` / `code_register` / `cc_register` | 定时抢注、群链接抢注、群按钮抢注、兑换码抢注、CC 网页抢注 |
+| 抢注册 | `scheduled_register` / `link_register` / `button_register` / `code_register` / `whitelist_register` / `cc_register` | 定时抢注、群链接抢注、群按钮抢注、兑换码抢注、白名单抢注、CC 网页抢注 |
 | 抢红包 | `redpacket` | 关键词抢红包 |
 | 群保号 | `keepalive` | 群聊保号 |
 | 签到、诗词群签到、防群验证 | `signin` / `signin_poem` / `signin_guard` | 三类签到相关任务 |
 | 自定义步骤、自定义任务 | `custom`、`custom_workflow.py` | 可视化步骤、触发条件、分支循环 |
 | AI 水群 | `ai_flock_*` 字段、水群任务卡 | 以主人身份在群里接话；不要和「不懂就问我」混为一谈 |
 
-任务类型的中文名与内部 `type`：签到 `signin`、诗词群签到 `signin_poem`、防群验证 `signin_guard`、定时抢注 `scheduled_register`、抢注/抢码 `grabcodes`、抢红包 `redpacket`、群保号 `keepalive`、自定义步骤 `custom`、群链接抢注 `link_register`、群按钮开注 `button_register`、兑换码抢注 `code_register`、CC 网页抢注 `cc_register`。
+任务类型的中文名与内部 `type`：签到 `signin`、诗词群签到 `signin_poem`、防群验证 `signin_guard`、定时抢注 `scheduled_register`、抢注/抢码 `grabcodes`、抢红包 `redpacket`、群保号 `keepalive`、自定义步骤 `custom`、群链接抢注 `link_register`、群按钮开注 `button_register`、兑换码抢注 `code_register`、白名单抢注 `whitelist_register`、CC 网页抢注 `cc_register`。
 
 总览「接下来」的排期同时读 `automations.next_run_at` 和 `emby_accounts` 的 `next_run_at` / `retry_at` / `circuit_until`，合并后按时间取最近 6 条；观看保号不在 `automations` 表里，不能只查任务表。观看保号的排队/执行状态来自 `emby_jobs`。
 
@@ -69,16 +69,16 @@
 - 累计时长与手动执行：`duration_mode='quota'` 时，自动任务若滚动窗口内已达标，`run_keepalive()` 返回 `quota_full=True` 与 `quota_next_at`，`_finish()` 不写 0 秒 `emby_runs`、不刷新 `last_run_at`，把 `next_run_at` 设为最早成功记录滚出窗口后的时间，避免随机排期反复空跑并把下一次执行推到周期之外。手动任务不受额度限制，固定按 `quota_minutes` 观看完整时长，例如 28 天 10 分钟即使已看满 10 分钟也再看 10 分钟；实际预算由 `quota_watch_plan()` 在目标上随机增加 10 秒~3 分钟，自动按剩余时长、手动按完整时长，避免刚好卡整分钟。只有真实观看才按成功刷新排期。
 - 下一次观看来源：`emby_accounts.watch_mode` 取 `latest`、`continue`、`series`，默认 `latest`（原「最新入库」逻辑）；`continue` / `series` 另存 `watch_series_id` / `watch_series_name`。老库由 `_ensure_account_watch_cols()` 在 `init_schema()` 自动补列，老账号迁移为 `latest`，不改变原任务行为。`latest` 仍走 `GET /emby/Items?SortBy=DateCreated`；`continue` 与 `series` 都必须只用 Emby 官方用户库接口：播放历史用 `GET /emby/Users/{UserId}/Items` 的 `Filters=IsResumable` 和 `Filters=IsPlayed`，`SortBy=DatePlayed`、`SortOrder=Descending`，合并后按 `UserData.LastPlayedDate` 倒序；剧集分集用同一接口带 `ParentId={SeriesId}`、`Recursive=true`、`IncludeItemTypes=Episode`、`EnableUserData=true`，24 集/页，单剧上限 3000 集，`ordered_episodes()` 按季/集排序并排除有常规季时的第 0 季特别篇。
 - 续播状态机：`continue` 取最近一条历史，`PlayedPercentage < 70` 且未标记看完时按 `UserData.PlaybackPositionTicks` 续看；达到 70% 或已看完时，若是剧集就往后找未看完的下一集，没有下一集或本身是电影就继续下一条历史；全部历史都不可用才回退 `_pick_item()` 的原随机逻辑。`series` 读完整剧集列表，找 `LastPlayedDate` 最新的一集：未看完从保存位置续播，已看完取下一集；最后一集已看完时标记 `series_finished` 并返回空计划，不再回到第一集巡演，由 `_finish_finished_series()` 回退 `latest` 并通知。首轮无记录从第一集开始。指定剧模式只允许 `mark` / `keep`，后端会把 `clean` 强制改为 `keep` 并清掉 `clean_userdata`，`random` 也只在 `mark` / `keep` 中随机；运行中的 `_stop()` 和异常自愈同样不会清指定剧进度。`continue` 仍可选择 `clean`，清理后下一次没有历史会回退随机。
-- 观看时长与失败换集：`continue` / `series` 首次按“期望任务时长”设定 `task_target_sec`，单集片长不够时任务会继续下一集补足，不会被单集片长截断；`latest` 仍按单集片长截断，保持原进度条行为。`watch_one()` 会先遍历当前条目的所有 `MediaSources` 逐个尝试；当前集全部版本都失败时，`continue` / `series` 才换下一集，最多连续跳过 2 集。续播使用 Emby 保存的起播位置，新集/第一集从 0 开始，心跳进度仍按 `build_plan()` 推进。
+- 观看时长与失败换集：`continue` / `series` 首次按“期望任务时长”设定 `task_target_sec`，单集片长不够时任务会继续下一集补足，不会被单集片长截断；`latest` 仍按单集片长截断，保持原进度条行为。`watch_one()` 会先遍历当前条目的所有 `MediaSources` 逐个尝试；当前集全部版本都失败时，`continue` / `series` 才换下一集，最多连续跳过 2 集。续播使用 Emby 保存的起播位置，新集/第一集从 0 开始，心跳进度仍按 `build_plan()` 推进。拉流上限范围为 `20~3072MB`，只有 `duration_mode=bytes` 用它按码率换算观看时长；`range` / `quota` 只看时间上限，不按面板流量上限截断，取流字节数按本次计划时长、25 秒读前缓冲和实际码率另算，仅多留 10 秒 + 4MB 余量。
 - 指定剧完结与下一次集数：`emby_accounts` 新增 `watch_next_episode_label`，由 `episode_label()` 生成「第 N 季第 M 集 · 标题」，选剧/换剧时先写「从第一集开始」，保存后前端调用 `POST /api/emby/accounts/{id}/next-episode`，由 `refresh_next_episode_label()` 即时读取分集与 `UserData`、写回真实续看集；每次任务结束再由 `_finish()` 写回下一次预计集数；看完最后一集或切回非 `series` 模式时清空。`series_done_at` / `series_done_name` 记录已完结提醒，`update_account()` 在观看模式或剧集变化时清空。完结时 `run_keepalive()` 返回 `series_finished=True`，`_finish_finished_series()` 只在首次完结时把账号改回 `latest`，并通过 `notify` 发送一次「🎬 观看保号 · 账号名」通知；前端 `maybeShowEmbySeriesDone()` 每次页面加载弹一次，账号卡 `embyWatchText()` 持续显示提醒。
-- 观看总时间范围：全局配置 `settings.key='emby_ka_config'` 新增 `window_enabled`、`window_start`（默认 `01:00`）、`window_end`（默认 `06:00`），`normalize_hhmm()` 校验格式且起止不能相同。`in_watch_window()` 支持跨午夜，`next_window_start()` 计算下一个窗口。普通自动排期落在窗口外或恰好卡在窗口起点时，`reschedule_outside_window()` / `tick()` 会把它推到窗口内的随机时刻，不再统一显示 `01:00`；已经位于窗口内且不在起点的排期保持不动。失败重试由 `retry_at` 精确控制，按 `retry_hours` 排到失败后的固定小时数，`reschedule_outside_window()` 完全跳过待重试账号，即使重试时刻在窗口外也不重排；`tick()` 和 `advance()` 允许已到点的重试任务在窗口外执行。手动任务和连通测试不受总窗口限制。
+- 观看总时间范围：全局配置 `settings.key='emby_ka_config'` 新增 `window_enabled`、`window_start`（默认 `01:00`）、`window_end`（默认 `06:00`），`normalize_hhmm()` 校验格式且起止不能相同。`in_watch_window()` 支持跨午夜，`next_window_start()` 计算下一个窗口。普通自动排期落在窗口外或恰好卡在窗口起点时，`reschedule_outside_window()` / `tick()` 会把它推到窗口内的随机时刻，不再统一显示 `01:00`；已经位于窗口内且不在起点的排期保持不动。失败重试由 `retry_at` 精确控制，按 `retry_hours` 排到失败后的固定小时数，`reschedule_outside_window()` 完全跳过待重试账号，即使重试时刻在窗口外也不重排；`tick()` 和 `advance()` 允许已到点的重试任务在窗口外执行。手动任务和连通测试不受总窗口限制。新加入但 `last_run_at=0` 的任务是首次观看硬性例外：创建/启用时 `next_run_at` 随机落在 `FIRST_RUN_SPREAD_SEC`（150 秒，留出调度余量，实际 3 分钟内）内；`promote_first_run_accounts()` 会把已被旧逻辑推到未来的首次排期拉回该范围，`reschedule_outside_window()` 和 `_spread_start_aligned()` 跳过首次任务，`tick()` / `advance()` 即使当前在窗口外也允许首次自动任务执行。额度已满（`last_result='quota'`）的账号不参与首次排期拉回，仍按配额释放时间等待。首次成功或失败写入 `last_run_at` 后，才恢复按窗口和随机间隔排期。
 - 独立开 App 请求（Capabilities）：`emby_accounts.cap_windows` 保存任务自己的时间段（`NULL` 表示默认 `12:00–14:00`、`18:00–22:00`，`[]` 表示该任务不发），`emby_ka_config.cap_global_enabled` / `cap_global_windows` 提供全局覆盖；全局开启后任务自己的时间段失效但保留。每个任务在每个时间段内随机发一次 `POST /Sessions/Capabilities/Full`，时间段可删改、可无限新增，重叠时每个时间段各发一次；有 `next_run_at` 的任务在排期前 10 分钟额外发一次，不替代日常时间段。独立请求只登录/复用 token 后发 Capabilities，不发 `PlaybackInfo`、不取流、不发 `Playing/Progress/Stopped`，不写 `emby_runs`；调度记录在 `emby_cap_pings`，保留 7 天。正式伪装播放不再发送 Capabilities，`run_keepalive()` 从 `PlaybackInfo` 开始。
 - 预演文案与步骤：`runEmbyAccount()` 不再用 `kaLastItem()` 猜上一次片名；未指定影片时 `introItem=''`，`kaNowText()` 连接阶段显示「正在打开资源库」、浏览阶段显示「正在打开剧集」，详情阶段拿到真实条目后才显示「正在查看剧集：…」。10 秒启动预演只走「准备观看、登录账号、连接服务、浏览片库、看详情页」五步，停在「看详情页」；「加载播放」及之后步骤只在后台真实模拟播放回传时显示。原「开始播放」步骤文案改为「稳定播放」，仍兼容后台 `开始观看` / `正常观看中` 步骤名匹配。
 - 观看任务可选动作：`emby_accounts.weak_net_mode` / `seek_mode` 取 `on`、`random`、`off`，`ending_action` 取 `clean`、`mark`、`keep`、`random`；新建任务默认 `keep`，只有显式选择 `clean` / `clean_userdata=1` 才清理观看记录。`next_weak_net` / `next_seek` / `next_ending_action` 保存排期下一次实际会执行的结果，排期列表和保活中心直接展示这组值；任务结束后由 `_finish` 重掷（连通测试 `probe` 不重掷）。`clean_userdata` 只作为旧客户端兼容字段，新代码以 `ending_action` 为准。保活中心启动阶段也会读取任务关闭项，关闭的「模拟弱网」「拉进度条」从启动开始即显示 ×；运行中再按 `live` 的实际命中和结尾动作刷新。保留 10 秒启动预演走步骤，但预演不推进度条；预演结束后提交任务并接续步骤，进度从真实起播后开始计算。保活中心 `progress` 只按 `watched_sec / plan_sec` 计算，准备阶段保持 0；步骤完成度只通过 `kaFlow` 状态展示，不能用步骤数量推百分比。
 - 观看结尾请求：先发 `POST /Sessions/Playing/Stopped`，保持视频连接约 0.8 秒后再断流；随后 `clean` 用 `POST /Users/{UserId}/Items/{ItemId}/UserData` 重置播放状态、播放次数和续播进度，`mark` 用 Emby 官方 `POST /Users/{UserId}/PlayedItems/{ItemId}`，`keep` 只停止会话、不写 UserData。所有请求复用 `build_headers(profile)`（登录后传 `token` / `user_id`）的 UA、Client、Device、Version、DeviceId，禁止另拼请求头。
 - 观看取流与身份：`_stream_variants()` 优先真实客户端使用的 `/emby/videos/{ItemId}/original.{ext}`（容器为 `mov,mp4,...` 时收敛为 `mp4`），失败才退回官方 `Static=true` 的 `/emby/Videos/{ItemId}/stream.{ext}`；不再先发 `Static=false` 触发 ffmpeg 500。观看主链路改用 `_open_live_stream()` 一次播放只开一条长连接：从 0 开始不带 `Range`，连接保持到播放结束或流量上限；`_pull()` 仅保留给非 SenPlayer 的 MKV 尾部探测等旧路径。SenPlayer 取流使用 `build_stream_headers()`：`X-Emby-Authorization` 用 `UserId` + `Token`（不是 `Emby UserId`），带 `Icy-MetaData: 1`，不带 `Accept-Language`；URL 带 `DeviceId`、`MediaSourceId`、`PlaySessionId`、`api_key`、`X-Emby-Token`。登录后 API 头仍由 `build_headers(profile, token, user_id)` 补 `X-Emby-Token` 和 `X-Emby-Authorization` 的 `Token` / `Emby UserId`，不再发送 `x-emby-client` 等自定义头；原文件直连的 `PlayMethod` 为 `DirectPlay`。内置模板共 8 个，版本跟客户端最新：SenPlayer 6.4.1、EplayerX 10.0.24、Forward 1.3.18、Rex 1.2、Hills 1.11.0、Yamby 2.1.0.11、CapyPlayer 1.1.8、Lenna 1.0.18。模板 `device_id` 留空；新账号套用模板时由 `new_device_id()` 随机生成，编辑已有账号时保留原 DeviceId，禁止写入真实设备号。缓存 `access_token` 也先进入请求头，并用 `/Users/{UserId}` 校验（不再调用会 500 的 `/Users/Me`）。`Sessions/Playing`、`Progress`、`Stopped` 三件套不再共用统一 query：SenPlayer 三件套带 browse query 且不带 token；Hills 三件套带完整 auth query，token 在 query；Rex / Lenna / EplayerX / CapyPlayer / Yamby / Forward 及未采样新客户端不带 query。
 - 身份模板与设备伪装：`list_templates()` 返回 `platform`、`device_form`、`device_options`、`behavior`，前端身份模板处只读展示行为说明；Device 独立选择，下拉显示真机名并写入当前软件代号。Android 设备库含 vivo X500 Pro / X500 Pro Max / X500、iQOO 16 / 15 / 10，Hills 写 `PDxxxx`、CapyPlayer 写 `VxxxxA`、Yamby 写 `vivo-VxxxxA`；Rex 只给 iPhone 14~18 代 16 个具体机型（去掉 Plus/e），写 `iPhoneXX,X`；其他 iOS 模板固定 `iPhone`。`validate_profile()` 同时校验平台、设备形式和 Hills Android 版本：X500 全系只允许 17，iQOO 10 只允许 15，其他常规 16/17，18 拒绝；前端保存前也做同样拦截。模板锁 Client / Version / UA，Device 允许在模板内单独覆盖；Hills 的 UA Android 版本按所选真机重算。
-- 观看协议补全：Capabilities 改由独立 `tick_capability_pings()` 调度，按任务/全局时间段随机发送，并在正式观看前 10 分钟额外发一次；正式播放链路不再发送 Capabilities。`PlaybackInfo` 请求体补 `DeviceProfile`（DirectPlay 容器/编解码、HLS 兜底、字幕能力）、`EnableDirectPlay` / `EnableDirectStream` / `EnableTranscoding`、`DeviceId`；query 已收敛为真实 SenPlayer 的四项：`UserId`、`IsPlayback=false`、`AutoOpenLiveStream=false`、`MediaSourceId`，不再带 `DeviceId`、`MaxStreamingBitrate`、`StartTimeTicks`、`reqformat`、query token；POST 和 GET 兜底保持一致。会话体补 `PlaybackStartTimeTicks`、`AudioStreamIndex`、`SubtitleStreamIndex`、`VolumeLevel=100`、`IsMuted=false`、`RepeatMode=RepeatNone`，音轨/字幕轨优先取 MediaSource 的默认索引。`_with_key()` 仍用于 API 查询串补 `api_key` 和 `X-Emby-Token`；SenPlayer 取流走独立 `build_stream_headers()`，不再复用 API 头的 `Emby UserId` / `Accept-Language`。主取流由 `_LiveStream` 单条长连接按码率节流：允许 25 秒读前缓冲，之后按码率消费，不再每 10 秒断开重开 `Range`；流量上限、取消和停止仍会关闭连接。心跳首跳有概率延迟到 17~20 秒，后续在 10 秒附近抖动，并偶发丢一拍 `Progress`；观看时长仍按计划步数累计，不因丢拍缩水。MKV 尾部 256KB 探测只保留给非 SenPlayer 客户端，SenPlayer 不再额外请求尾部 Range。`PlaybackInfo` 和取流仍以 `MediaSources` 实际容器/大小/码率为准，不按文件名猜。
+- 观看协议补全：Capabilities 改由独立 `tick_capability_pings()` 调度，按任务/全局时间段随机发送，并在正式观看前 10 分钟额外发一次；正式播放链路不再发送 Capabilities。`PlaybackInfo` 请求体补 `DeviceProfile`（DirectPlay 容器/编解码、HLS 兜底、字幕能力）、`EnableDirectPlay` / `EnableDirectStream` / `EnableTranscoding`、`DeviceId`；query 已收敛为真实 SenPlayer 的四项：`UserId`、`IsPlayback=false`、`AutoOpenLiveStream=false`、`MediaSourceId`，不再带 `DeviceId`、`MaxStreamingBitrate`、`StartTimeTicks`、`reqformat`、query token；POST 和 GET 兜底保持一致。会话体补 `PlaybackStartTimeTicks`、`AudioStreamIndex`、`SubtitleStreamIndex`、`VolumeLevel=100`、`IsMuted=false`、`RepeatMode=RepeatNone`，音轨/字幕轨优先取 MediaSource 的默认索引。`_with_key()` 仍用于 API 查询串补 `api_key` 和 `X-Emby-Token`；SenPlayer 取流走独立 `build_stream_headers()`，不再复用 API 头的 `Emby UserId` / `Accept-Language`。主取流由 `_LiveStream` 单条长连接按码率节流：允许 25 秒读前缓冲，之后按码率消费，不再每 10 秒断开重开 `Range`；`bytes` 模式的流量上限、取消和停止会关闭连接，`range` / `quota` 只按计划时间结束。心跳首跳有概率延迟到 17~20 秒，后续在 10 秒附近抖动，并偶发丢一拍 `Progress`；观看时长仍按计划步数累计，不因丢拍缩水。MKV 尾部 256KB 探测只保留给非 SenPlayer 客户端，SenPlayer 不再额外请求尾部 Range。`PlaybackInfo` 和取流仍以 `MediaSources` 实际容器/大小/码率为准，不按文件名猜。
 - AI：`ai_assistant.py` 只做两件事：生成任务草稿、根据脱敏日志做排障建议；不直接写库、不发 Telegram、不上传图片。`app/ai_ops.py` 提供「不懂就问我」（旧称「问问 AI」）的问答/巡检/代维三种工作方式：问答只读快照，巡检按账号权限执行只读命令、读取任务/规则/运行日志/项目文件，并在用户明确确认后受控修改配置或项目文件，代维代理本机 opencode；除巡检的两阶段确认修改外，不会自动改任务、文件或凭据。
 
 ## 3. 全局执行模型
@@ -184,6 +184,7 @@
 | `link_register` | 链接注册 | 监听群内链接 | 把注册链接交给机器人，支持随机/串行接力 |
 | `button_register` | 按钮开注 | 监听群内公告按钮 | 点公告按钮，再走机器人注册 |
 | `code_register` | 兑换码 | 监听群内兑换码/链接 | 把码交给机器人，支持串行接力 |
+| `whitelist_register` | 白名单 | 监听群内 `<服务器名>-Whitelist_<token>` | 直接发码兑换，无账号即停止 |
 | `cc_register` | CC 抢注 | CC 站点流程 | 使用已保存账号信息完成 CC 站点注册/抢注 |
 
 ## 5. 各任务类型详解
@@ -201,6 +202,7 @@
 - `click_times` 1–20，`click_interval` 50–3000 毫秒，`refresh_buttons` 0/1。
 - `success_kw` / `fail_kw`：成功、失败关键词；`points_pat` 积分提取正则。
 - `signin_recognition_mode`：`none` / `captcha` / `image` / `poem` / `text` / `emoji` / `math`；AI 生成只允许 `none/captcha/text/emoji/math`，不要生成 `image` 或 `poem`。
+- AI API 引用清理只移除失效的 API ID；`text` 和 `emoji` 可本地完成，必须保留用户选定的模式，不能重置为 `none`。`image` / `captcha` / `poem` / `math` 依赖 AI，无可用 API 时才回退 `none`。
 - `math`（图片数学题）：等待带答案按钮的新图片，AI 读图只输出「算式=结果」，本地 `_text_math_answer` 重算核对（冲突以本地为准），再用容错匹配（原文→归一→数值相等→唯一包含，如「13」可匹配「13 分」）点击对应答案按钮；固定点按钮、不回复文字，不需要 `signin_captcha_source` 和 `signin_image_prompt`，识别使用所选 AI API。找不到图片或答案按钮无匹配时按失败处理、不提交猜测答案。
 - `signin_captcha_source`：仅 `captcha`/`text` 模式使用，值可为 `image`、`text` 或 `image,text`。
 - `signin_independent`：1 表示不跟随全局统一签到窗口；`signin_windows` 可配置任意多个时间段，`signin_window_mode` 决定单任务 `all`（每段各签一次）或 `random`（每日随机选一段只签一次，新建默认）。旧任务的 `signin_second_enabled` + 第二时间段仍兼容。
@@ -350,7 +352,17 @@
 - `result_timeout` 控制等待结果；`existing_kw` 命中已有号提示时停止。
 - 排错重点：兑换码是否被识别、是否是“已使用”、机器人是否要求验证、串行接力是否过早停止。
 
-### 5.12 `cc_register` CC 抢注
+### 5.12 `whitelist_register` 白名单抢注
+
+- 监听群里的白名单码 `<服务器名>-Whitelist_<token>`，服务器名可含中文和空格，必须整段保留，不能按空格或第一个 `-` 截断。
+- 与兑换码抢注共用同一套 Bot 入口和按钮处理：先发 `/start`，点 `btn_text` 按钮（默认「白名单码」），等 `keywords`（默认「白名单激活码」）后直接发送完整白名单码；不提交注册用户名和安全码。
+- `existing_kw`（默认「需要您先拥有 Emby 账户」）命中时是硬停止：记录 `no_account`，不换下一个码，也不当普通失效继续轮询。
+- 成功关键词默认「签出的白名单」；`link_mode`/`link_limit`/`link_wait` 控制随机一条或串行接力；明确失效才试下一条。
+- 已使用播报（如「白名单码激活 - 某人 使用了 …」）和 Bot 的占位模板（`Whitelist_xxxx`、含「形如/格式」）在提取阶段隔离，不能当新码。
+- 日志和任务卡只显示脱敏后的 `***-Whitelist_#xxxx`，不落服务器名和完整 token；群消息原文和发送给 Bot 的码不写入日志。
+- 排错重点：码是否被遮挡/已使用、服务器名是否完整、Bot 是否先要求有账号、是否把无账号提示误判成失效。
+
+### 5.13 `cc_register` CC 抢注
 
 - 使用已保存的 CC 站点账号信息（`cc_username`、`cc_email` 等）执行站点注册/抢注；密码等凭据不放在任务行里。
 - 排错优先看站点是否可达、账号信息是否完整、验证码/邮件码是否拿到、站点是否风控。
@@ -435,7 +447,7 @@
 ## 7. AI 生成任务草稿规则
 
 - 只返回一个 JSON 对象，不执行任何操作；字段必须来自当前 `AutoIn` 和步骤白名单。
-- 可以生成全部 12 类任务草稿：`signin/signin_poem/signin_guard/scheduled_register/grabcodes/redpacket/keepalive/custom/link_register/button_register/code_register/cc_register`。
+- 可以生成全部 13 类任务草稿：`signin/signin_poem/signin_guard/scheduled_register/grabcodes/redpacket/keepalive/custom/link_register/button_register/code_register/whitelist_register/cc_register`。
 - `cc_register` 只生成非敏感骨架，用户名、邮箱、密码必须由用户手动补；任何类型都不代填凭据、API Key、session 或验证码答案。
 - 草稿一律 `enabled=0`；不生成 `id`、执行状态、日志、凭据、API 地址或密钥。
 - 用户只说“签到”时：优先 `signin`；说“打开小程序/网页签到/CF 验证”时用 `custom` + `miniapp_open` 组；说“每天在群里发一句话”时用 `keepalive`。
@@ -446,7 +458,7 @@
 
 ## 8. AI 排错规则
 
-AI 排障入口覆盖全部自动化任务、MiniApp/CF 签到和观看保活。复杂类型（尤其 CC 抢注）可能只给分析、不给可直接回写的配置建议。任何建议都必须通过前端和后端的按类型白名单。
+AI 排障入口覆盖全部自动化任务、MiniApp/CF 签到和观看保活。复杂类型（尤其 CC 抢注）可能只给分析、不给可直接回写的配置建议。任何建议都必须通过前端和后端的按类型白名单。 多条建议可逐条应用：已应用项保留并标记为「已应用」，未应用项继续显示；每次只提交当前字段，应用后同步刷新任务卡，不会因为点了一条就把其余建议清空。 排障结果按账号和任务暂存在 `sessionStorage`，保留 1 小时；收起/重开任务卡、切页或刷新页面后会自动恢复分析和已应用状态，任务指纹变化时只读展示并禁用应用。
 
 CF/MiniApp 签到使用独立接口 `/api/cf/{id}/diagnose`，证据来自 `cf_last` 的最近一次执行和全部步骤；观看保活使用 `/api/emby/accounts/{id}/diagnose`，证据来自当前账号和最多 200 次 `emby_runs`。两者都不看同账号其它任务。CF 卡在 Turnstile 时只解释出口 IP/风控，不建议绕过；观看保活 401/403 只解释鉴权，不换设备身份或凭据。三类 AI 排障和 AI 建任务都不设置输出 Token 上限，也不截断分析、理由、错误文案或证据字数，实际长度由服务商/模型上限决定；不要再把“分析最多多少字”“最多几条建议”写进提示词。排障失败时前端会 toast 并滚动到错误块，失败原因不再只藏在详情底部。
 
@@ -473,7 +485,7 @@ AI 风格学习的记忆蒸馏默认 1600 Token，截断时用 3 倍预算重试
 - 保号：`poll_interval`、`keep_window`、`win_start`、`win_end`、`cooldown`、`cooldown_unlimited`。
 - 定时抢注：`scheduled_at`、`history_first`、`poll_interval`。
 - 抢码/红包：`keywords`、`poll_interval`、`cooldown`、`cooldown_unlimited`、`success_window_seconds`、`success_reply_enabled`、`success_reply_text`、`success_reply_delay`。
-- 链接/按钮/兑换码注册：`link_mode`、`link_limit`、`link_wait`、`existing_kw`、`success_reply_enabled`、`success_reply_text`、`success_reply_delay`、`announcement_kw`、`announcement_button`。
+- 链接/按钮/兑换码/白名单注册：`link_mode`、`link_limit`、`link_wait`、`existing_kw`、`success_reply_enabled`、`success_reply_text`、`success_reply_delay`、`announcement_kw`、`announcement_button`；白名单不需要 `link_credential`。
 - 自定义：`chain_retry`。
 
 不要建议：`target`、`name`、`groups`、`enabled`、`type`、`custom_steps`、`signin_image_prompt`、`ai_flock_prompt`、任何凭据、账号 ID、API Key、验证码答案。
