@@ -37,7 +37,7 @@ class FakeEmby:
                  play_session="ps-1", size=900 * 1024 * 1024, bitrate=8 * 1000 * 1000,
                  items=None, search_items=None, series_items=None,
                  media_sources=None, fail_sources=None, fail_items=None,
-                 history_items=None):
+                 history_items=None, content_bytes=12 * 1024 * 1024):
         self.requests = []
         self.request_headers = []
         self.bodies = []
@@ -47,7 +47,7 @@ class FakeEmby:
         self.play_session = play_session
         self.size = size
         self.bitrate = bitrate
-        self.content = b"x" * (2 * 1024 * 1024)
+        self.content = b"x" * content_bytes
         self.items = items if items is not None else [
             {"Id": "i1", "Name": "示例剧集", "RunTimeTicks": 30 * 60 * 10000000}]
         self.search_items = search_items if search_items is not None else [
@@ -402,6 +402,41 @@ class AccountDefaultsTests(unittest.TestCase):
         self.assertEqual(account["clean_userdata"], 1)
 
 
+class TaskProxyTests(unittest.TestCase):
+    def test_old_account_follows_default_proxy(self):
+        db = make_db()
+        row = account_row(db)
+        self.assertEqual(row["proxy_node"], "")
+
+    def test_task_proxy_node_round_trip_and_normalize(self):
+        db = make_db()
+        row = account_row(db, proxy_node="node-a")
+        self.assertEqual(row["proxy_node"], "node-a")
+        self.assertEqual(ka.update_account(db, row["id"], {"proxy_node": "direct"})["proxy_node"], "direct")
+        self.assertEqual(ka.update_account(db, row["id"], {"proxy_node": "follow"})["proxy_node"], "")
+
+
+class QuotaModeTests(unittest.TestCase):
+    def test_quota_mode_defaults_to_rolling_and_normalizes(self):
+        db = make_db()
+        row = account_row(db)
+        self.assertEqual(row["quota_mode"], "rolling")
+        self.assertEqual(ka.update_account(db, row["id"], {"quota_mode": "calendar"})["quota_mode"],
+                         "calendar")
+        self.assertEqual(ka.update_account(db, row["id"], {"quota_mode": "daily"})["quota_mode"],
+                         "calendar")
+        self.assertEqual(ka.update_account(db, row["id"], {"quota_mode": "rolling"})["quota_mode"],
+                         "rolling")
+        self.assertEqual(ka.normalize_quota_mode("weird"), "rolling")
+
+    def test_quota_mode_returned_in_account_payload(self):
+        db = make_db()
+        row = account_row(db, duration_mode="quota", quota_mode="calendar")
+        listed = {a["id"]: a for a in ka.list_accounts(db)}[row["id"]]
+        self.assertEqual(listed["duration"]["quota_mode"], "calendar")
+        self.assertEqual(listed["quota"]["period"], "calendar")
+
+
 class IconTests(unittest.TestCase):
     def test_icon_url_round_trip_and_clear(self):
         db = make_db()
@@ -707,6 +742,102 @@ class QuotaRunTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(ka.quota_watch_plan(600), 780)
         self.assertEqual(ka.quota_watch_plan(0), 0)
 
+    def test_calendar_quota_single_day_resets_at_local_midnight(self):
+        db = make_db()
+        account = account_row(db, duration_mode="quota", quota_minutes=70,
+                              quota_mode="calendar")
+        midnight = ka.local_midnight()
+        # 昨天看过 70 分钟：滚动窗口会算进来，1 天自然日必须清零。
+        for finished in (midnight - 3600, midnight - 7200):
+            db.execute("INSERT INTO emby_runs(account_id,ok,msg,item,play_sec,bytes,steps_json,finished_at) "
+                       "VALUES(?,?,?,?,?,?,?,?)",
+                       (account["id"], 1, "ok", "片", 2100, 0, "[]", finished))
+        db.commit()
+        rolling = ka.quota_progress(db, account["id"], 1, 70, "rolling")
+        calendar = ka.quota_progress(db, account["id"], 1, 70, "calendar")
+        self.assertGreater(rolling["watched_sec"], 0)
+        self.assertEqual(calendar["watched_sec"], 0)
+        self.assertEqual(calendar["remaining_sec"], 70 * 60)
+        self.assertEqual(calendar["period"], "calendar")
+        self.assertEqual(calendar["day_start"], midnight)
+        self.assertEqual(calendar["days"], 1)
+
+    def test_calendar_quota_splits_cross_midnight_run(self):
+        db = make_db()
+        account = account_row(db, duration_mode="quota", quota_minutes=70,
+                              quota_mode="calendar")
+        midnight = ka.local_midnight()
+        # 23:50 开始看 20 分钟，跨过午夜：1 天模式下只有 10 分钟落在今天。
+        db.execute("INSERT INTO emby_runs(account_id,ok,msg,item,play_sec,bytes,steps_json,finished_at) "
+                   "VALUES(?,?,?,?,?,?,?,?)",
+                   (account["id"], 1, "ok", "片", 1200, 0, "[]", midnight + 600))
+        db.commit()
+        progress = ka.quota_progress(db, account["id"], 1, 70, "calendar")
+        self.assertEqual(progress["watched_sec"], 600)
+        self.assertEqual(progress["watched_today_sec"], 600)
+
+    def test_calendar_quota_21_days_keeps_accumulating(self):
+        """21 天 20 分钟：21 是自然日天数，不是每天 20 分钟。"""
+        db = make_db()
+        account = account_row(db, duration_mode="quota", quota_days=21,
+                              quota_minutes=20, quota_mode="calendar")
+        midnight = ka.local_midnight()
+        # 窗口起点 = 今天 00:00 往前 20 天；昨天看 3 分钟、前天看 5 分钟都要累计。
+        rows = [(180, midnight + 600), (300, midnight - 86400 - 3600)]
+        # 窗口外（第 21 天整条掉出去）与卡在窗口边界跨午夜的记录各一条。
+        rows.append((600, midnight - 21 * 86400 + 60))
+        rows.append((600, midnight - 20 * 86400 + 120))
+        for sec, finished in rows:
+            db.execute("INSERT INTO emby_runs(account_id,ok,msg,item,play_sec,bytes,steps_json,finished_at) "
+                       "VALUES(?,?,?,?,?,?,?,?)",
+                       (account["id"], 1, "ok", "片", sec, 0, "[]", finished))
+        db.commit()
+        progress = ka.quota_progress(db, account["id"], 21, 20, "calendar")
+        self.assertEqual(progress["days"], 21)
+        self.assertEqual(progress["day_start"], midnight - 20 * 86400)
+        # 今天 3 分钟 + 前天 5 分钟 + 边界那条只算落在窗口内的 120 秒
+        self.assertEqual(progress["watched_sec"], 180 + 300 + 120)
+        self.assertEqual(progress["watched_today_sec"], 180)
+        self.assertEqual(progress["remaining_sec"], 1200 - 600)
+        # 滚动模式同期会额外算进「21 天前」那条，说明两种窗口确实不同
+        rolling = ka.quota_progress(db, account["id"], 21, 20, "rolling")
+        self.assertGreater(rolling["watched_sec"], progress["watched_sec"])
+
+    def test_calendar_quota_next_free_at_single_day(self):
+        db = make_db()
+        account = account_row(db, duration_mode="quota", quota_minutes=10,
+                              quota_mode="calendar")
+        now = int(time.time())
+        db.execute("INSERT INTO emby_runs(account_id,ok,msg,item,play_sec,bytes,steps_json,finished_at) "
+                   "VALUES(?,?,?,?,?,?,?,?)",
+                   (account["id"], 1, "ok", "片", 600, 0, "[]", now))
+        db.commit()
+        release = ka.quota_next_free_at(db, account["id"], 1, 10, "calendar")
+        self.assertEqual(release, ka.local_midnight(now) + 86400 + 60)
+        self.assertEqual(ka.quota_next_free_at(db, account["id"], 1, 600, "calendar"), 0)
+
+    def test_calendar_quota_next_free_at_drops_oldest_day(self):
+        """多天自然日窗口：达标后要等最早那天掉出窗口才重新需要观看。"""
+        db = make_db()
+        account = account_row(db, duration_mode="quota", quota_days=21,
+                              quota_minutes=20, quota_mode="calendar")
+        midnight = ka.local_midnight()
+        # 20 分钟都是 20 天前（窗口第一天）看的 → 明天 00:00 这条掉出窗口。
+        db.execute("INSERT INTO emby_runs(account_id,ok,msg,item,play_sec,bytes,steps_json,finished_at) "
+                   "VALUES(?,?,?,?,?,?,?,?)",
+                   (account["id"], 1, "ok", "片", 1200, 0, "[]", midnight - 20 * 86400 + 3600))
+        db.commit()
+        self.assertEqual(ka.quota_next_free_at(db, account["id"], 21, 20, "calendar"),
+                         midnight + 86400 + 60)
+        # 换成今天看满：要等 21 天后这条掉出去。
+        db.execute("DELETE FROM emby_runs")
+        db.execute("INSERT INTO emby_runs(account_id,ok,msg,item,play_sec,bytes,steps_json,finished_at) "
+                   "VALUES(?,?,?,?,?,?,?,?)",
+                   (account["id"], 1, "ok", "片", 1200, 0, "[]", midnight + 3600))
+        db.commit()
+        self.assertEqual(ka.quota_next_free_at(db, account["id"], 21, 20, "calendar"),
+                         midnight + 21 * 86400 + 60)
+
     def test_quota_next_free_at_waits_for_oldest_record_to_expire(self):
         db = make_db()
         account = account_row(db)
@@ -844,6 +975,45 @@ class WatchModeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(playing[0]["ItemId"], "e2")
         self.assertEqual(playing[0]["PositionTicks"], 0)
 
+    async def test_continue_quota_advances_after_episode_plan_end_rounding(self):
+        """#32：1488s 剧集按 int(片长*0.97)=1443s 播完，应按单集计划口径继续下一集。"""
+        e1 = episode_row("e1", 1, 1, played=True, percent=100,
+                         last_played="2026-12-01T10:00:00Z")
+        e2 = episode_row("e2", 1, 2)
+        e3 = episode_row("e3", 1, 3)
+        for ep in (e1, e2, e3):
+            ep["RunTimeTicks"] = 1488 * TICKS
+        fake = FakeEmby(items=[], search_items=[], series_items=[e1, e2, e3], history_items=[e1])
+        account = account_row(self.db, watch_mode="continue", duration_mode="quota",
+                              quota_days=1, quota_minutes=70, quota_mode="calendar",
+                              stream_cap_mb=1024)
+        with patch.object(ka, "quota_watch_plan", return_value=4200):
+            result = await self._run(account, fake)
+        self.assertTrue(result["ok"], result)
+        ids = [body["ItemId"] for body in self._playing(fake)]
+        self.assertEqual(ids, ["e2", "e3"], result.get("steps"))
+        self.assertIn("继续看下一部", [s["name"] for s in result["steps"]])
+        self.assertEqual(result["play_sec"], 1443 * 2)
+
+    async def test_continue_quota_stops_normally_when_budget_runs_out(self):
+        """#32：剩余预算 600 秒时播满预算应正常结束，不能误判为片尾而接播。"""
+        e1 = episode_row("e1", 1, 1, played=True, percent=100,
+                         last_played="2026-12-01T10:00:00Z")
+        e2 = episode_row("e2", 1, 2)
+        e3 = episode_row("e3", 1, 3)
+        for ep in (e1, e2, e3):
+            ep["RunTimeTicks"] = 1488 * TICKS
+        fake = FakeEmby(series_items=[e1, e2, e3], history_items=[e1])
+        account = account_row(self.db, watch_mode="continue", duration_mode="quota",
+                              quota_days=1, quota_minutes=10, quota_mode="calendar",
+                              stream_cap_mb=1024)
+        with patch.object(ka, "quota_watch_plan", return_value=600):
+            result = await self._run(account, fake)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["play_sec"], 600)
+        self.assertEqual([body["ItemId"] for body in self._playing(fake)], ["e2"])
+        self.assertNotIn("继续看下一部", [s["name"] for s in result["steps"]])
+
     async def test_continue_movie_falls_through_to_next_history(self):
         movie = {"Id": "m1", "Name": "已看完电影", "Type": "Movie",
                  "RunTimeTicks": 600 * TICKS,
@@ -857,6 +1027,65 @@ class WatchModeTests(unittest.IsolatedAsyncioTestCase):
         result = await self._run(account, fake)
         self.assertTrue(result["ok"], result)
         self.assertEqual(self._playing(fake)[0]["ItemId"], "e1")
+
+    async def test_play_history_requests_last_played_date_field(self):
+        """#30：Fields 里必须显式带 UserDataLastPlayedDate，否则服务端不返回播放时间。"""
+        e1 = episode_row("e1", 1, 1, played=True, percent=100,
+                         last_played="2026-12-01T10:00:00Z")
+        e2 = episode_row("e2", 1, 2)
+        fake = FakeEmby(series_items=[e1, e2], history_items=[e1])
+        account = account_row(self.db, watch_mode="continue", duration_mode="range",
+                              dur_min_sec=60, dur_max_sec=60, stream_cap_mb=1024)
+        await self._run(account, fake)
+        history_queries = [q for m, path, q in fake.requests
+                           if path == "/emby/Users/u1/Items" and "Filters=" in q]
+        self.assertTrue(history_queries)
+        for query in history_queries:
+            self.assertIn("UserDataLastPlayedDate", query)
+
+    async def test_continue_prefers_newer_played_series_over_older_resume(self):
+        """最近看完 A 的一集，要接着看 A 的下一集，而不是更早没看完的 B（#30）。"""
+        b1 = {"Id": "b1", "Name": "B 第1集", "Type": "Episode", "SeriesId": "sB",
+              "SeriesName": "旧剧乙", "ParentIndexNumber": 1, "IndexNumber": 1,
+              "RunTimeTicks": 600 * TICKS,
+              "UserData": {"Played": False, "PlayedPercentage": 15,
+                           "PlaybackPositionTicks": 90 * TICKS,
+                           "LastPlayedDate": "2026-12-01T10:00:00Z"}}
+        b2 = {"Id": "b2", "Name": "B 第2集", "Type": "Episode", "SeriesId": "sB",
+              "SeriesName": "旧剧乙", "ParentIndexNumber": 1, "IndexNumber": 2,
+              "RunTimeTicks": 600 * TICKS, "UserData": {"Played": False}}
+        a1 = {"Id": "a1", "Name": "A 第1集", "Type": "Episode", "SeriesId": "sA",
+              "SeriesName": "新剧甲", "ParentIndexNumber": 1, "IndexNumber": 1,
+              "RunTimeTicks": 600 * TICKS,
+              "UserData": {"Played": True, "PlayedPercentage": 100,
+                           "LastPlayedDate": "2026-12-14T20:00:00Z"}}
+        a2 = {"Id": "a2", "Name": "A 第2集", "Type": "Episode", "SeriesId": "sA",
+              "SeriesName": "新剧甲", "ParentIndexNumber": 1, "IndexNumber": 2,
+              "RunTimeTicks": 600 * TICKS, "UserData": {"Played": False}}
+        fake = FakeEmby(series_items=[b1, b2, a1, a2], history_items=[b1, a1])
+        account = account_row(self.db, watch_mode="continue", duration_mode="range",
+                              dur_min_sec=120, dur_max_sec=120, stream_cap_mb=1024)
+        result = await self._run(account, fake)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(self._playing(fake)[0]["ItemId"], "a2")
+
+    async def test_continue_history_falls_back_when_dates_missing(self):
+        """服务端仍不返回播放时间时退化成两条列表各自顺序（未看完优先），不报错。"""
+        b1 = {"Id": "b1", "Name": "B 第1集", "Type": "Episode", "SeriesId": "sB",
+              "RunTimeTicks": 600 * TICKS,
+              "UserData": {"Played": False, "PlayedPercentage": 15,
+                           "PlaybackPositionTicks": 90 * TICKS}}
+        a1 = {"Id": "a1", "Name": "A 第1集", "Type": "Episode", "SeriesId": "sA",
+              "RunTimeTicks": 600 * TICKS,
+              "UserData": {"Played": True, "PlayedPercentage": 100}}
+        a2 = {"Id": "a2", "Name": "A 第2集", "Type": "Episode", "SeriesId": "sA",
+              "RunTimeTicks": 600 * TICKS, "UserData": {"Played": False}}
+        fake = FakeEmby(series_items=[b1, a1, a2], history_items=[b1, a1])
+        account = account_row(self.db, watch_mode="continue", duration_mode="range",
+                              dur_min_sec=120, dur_max_sec=120, stream_cap_mb=1024)
+        result = await self._run(account, fake)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(self._playing(fake)[0]["ItemId"], "b1")
 
     async def test_continue_without_history_falls_back_to_random_latest(self):
         latest = {"Id": "i1", "Name": "最新电影", "Type": "Movie",
@@ -1820,6 +2049,101 @@ class RunTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(paths.count("/emby/Sessions/Playing"), 1)
         self.assertGreaterEqual(paths.count("/emby/Sessions/Playing/Progress"), 1)
         self.assertIn("/emby/Users/u1/Items/i1/UserData", paths)
+
+    async def test_stream_short_of_minimum_is_not_a_success(self):
+        self.fake = FakeEmby(content_bytes=64 * 1024)
+        account = account_row(self.db, duration_mode="range", dur_min_sec=60, dur_max_sec=60)
+        result = await self._run(account)
+        self.assertFalse(result["ok"], result)
+        self.assertEqual(result["reason"], "stream_short")
+        self.assertEqual(result["play_sec"], 0)
+        end = [s for s in result["steps"] if s["name"] == "本次观看结束"][0]
+        self.assertFalse(end["ok"])
+        self.assertIn("最低要求", end["detail"])
+        self.assertIn("心跳", end["detail"])
+
+    async def test_zero_byte_stream_never_reports_success(self):
+        self.fake = FakeEmby(content_bytes=0)
+        account = account_row(self.db)
+        result = await self._run(account)
+        self.assertFalse(result["ok"], result)
+        self.assertIn(result["reason"], ("not_playable", "no_data"))
+        self.assertEqual(result["play_sec"], 0)
+        self.assertEqual(result["bytes"], 0)
+
+    async def test_strm_and_hls_sources_skip_minimum_stream_gate(self):
+        """STRM / HLS 来源只有壳或播放列表，拉流量小也不该判失败（#27）。"""
+        cases = [
+            ({"Id": "ms1", "Name": "STRM 源", "Container": "strm", "Size": 0,
+              "Path": "/media/movie.strm",
+              "MediaStreams": [{"Type": "Video", "BitRate": 0}]}, "STRM"),
+            ({"Id": "ms1", "Name": "HLS 源", "Container": "hls", "Size": 0,
+              "Path": "https://cdn.example.com/live/index.m3u8",
+              "IsInfiniteStream": True,
+              "MediaStreams": [{"Type": "Video", "BitRate": 0}]}, "HLS"),
+            ({"Id": "ms1", "Name": "1080p", "Container": "m3u8", "Size": 0,
+              "Path": "/x/list.m3u8",
+              "MediaStreams": [{"Type": "Video", "BitRate": 0}]}, "HLS"),
+        ]
+        for source, label in cases:
+            self.fake = FakeEmby(media_sources=[source], content_bytes=64 * 1024,
+                                 bitrate=0, size=0)
+            account = account_row(self.db, duration_mode="range",
+                                  dur_min_sec=60, dur_max_sec=60)
+            result = await self._run(account)
+            self.assertTrue(result["ok"], (label, result["msg"]))
+            self.assertEqual(result["play_sec"], 60)
+            self.assertGreater(result["bytes"], 0)
+            end = [s for s in result["steps"] if s["name"] == "本次观看结束"][0]
+            self.assertTrue(end["ok"])
+            self.assertIn(label, end["detail"])
+            self.assertIn("不按", end["detail"])
+
+    async def test_unknown_source_still_checks_minimum_stream(self):
+        """识别不出来的来源维持原规则；零字节任何来源都不算成功。"""
+        self.fake = FakeEmby(content_bytes=64 * 1024)
+        account = account_row(self.db, duration_mode="range", dur_min_sec=60, dur_max_sec=60)
+        result = await self._run(account)
+        self.assertFalse(result["ok"], result)
+        self.assertEqual(result["reason"], "stream_short")
+        # 心跳成功但一个字节都没读到：即使来源标成 HLS 也不能算成功
+        self.fake = FakeEmby(content_bytes=0, media_sources=[{
+            "Id": "ms1", "Name": "HLS 源", "Container": "hls", "Size": 0,
+            "MediaStreams": [{"Type": "Video", "BitRate": 0}]}])
+        result = await self._run(account)
+        self.assertFalse(result["ok"], result)
+        self.assertIn(result["reason"], ("not_playable", "no_data"))
+
+    async def test_unusual_source_kind_detection(self):
+        kind = ka.unusual_source_kind
+        self.assertEqual(kind({"container": "strm"}), "strm")
+        self.assertEqual(kind({"path": "/media/a.STRM"}), "strm")
+        self.assertEqual(kind({"name": "剧集 strm"}), "")
+        self.assertEqual(kind({"container": "hls"}), "hls")
+        self.assertEqual(kind({"path": "/x/index.m3u8"}), "hls")
+        self.assertEqual(kind({"name": "live.m3u"}), "hls")
+        self.assertEqual(kind({"protocol": "HttpLiveStreaming"}), "hls")
+        self.assertEqual(kind({"is_infinite_stream": True}), "hls")
+        # 普通视频、只有大小缺失（Size=0）都不能当非常规来源
+        self.assertEqual(kind({"container": "mkv", "path": "/media/a.mkv"}), "")
+        self.assertEqual(kind({"name": "1080p", "size": 0}), "")
+        self.assertEqual(kind({}), "")
+
+    async def test_stream_threshold_respects_source_kind(self):
+        ok = ka.stream_threshold_ok
+        self.assertFalse(ok(64 * 1024, 1024 * 1024, ""))
+        self.assertTrue(ok(2 * 1024 * 1024, 1024 * 1024, ""))
+        self.assertTrue(ok(64 * 1024, 1024 * 1024, "hls"))
+        self.assertTrue(ok(64 * 1024, 1024 * 1024, "strm"))
+        self.assertFalse(ok(0, 1024 * 1024, "hls"))
+        self.assertFalse(ok(0, 0, ""))
+
+    async def test_minimum_stream_bytes_scales_with_plan(self):
+        self.assertEqual(ka.minimum_stream_bytes(120, 8 * 1000 * 1000,
+                                                 900 * 1024 * 1024), 10 * 1024 * 1024)
+        self.assertEqual(ka.minimum_stream_bytes(10, 500 * 1000,
+                                                 2 * 1024 * 1024), 1024 * 1024)
+        self.assertEqual(ka.minimum_stream_bytes(60, 0, 0), 1024 * 1024)
 
     async def test_expired_token_relogin(self):
         account = account_row(self.db)

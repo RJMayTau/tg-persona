@@ -55,6 +55,8 @@
 ## 2. 系统架构
 
 - 后端：`main.py` 是 FastAPI 入口，包含 Telegram 账号运行时、监听、调度、签到、注册、任务 API 和面板 API。
+- 监听与网络兼容：默认入口 `python main.py` 创建 IPv6 双栈监听 socket（`::` + `IPV6_V6ONLY=0`，同时接收 IPv4/IPv6），系统不支持 IPv6 时回退 `0.0.0.0`；需要指定地址时用 `TG_HOST`（如 `127.0.0.1`、`::1`、`::`）。systemd、Docker 与安装脚本默认都走这条入口。
+- 信任代理与回源识别：`TRUSTED_PROXIES` 支持 IPv4、IPv6 与 CIDR；`_canonical_ip` 会把 IPv4-mapped IPv6（`::ffff:127.0.0.1` 等）归一成 IPv4 再匹配回环/可信代理，因此双栈监听下本机反代仍能识别 `X-Forwarded-For`、`X-Forwarded-Proto`、`X-Forwarded-Host`，服务器管理的同源校验与 `panel_public_base` 也兼容 IPv6 Host（`[addr]:port`）。
 - 前端：`web/index.html` 是单文件面板，负责账号切换、任务卡、编辑表单、日志、AI 草稿/排障展示；全局功能搜索的界面与定位在 `web/static/feature-search.js`，功能索引集中在 `web/static/feature-search-config.js`。
 - 账号隔离：每个 Telegram 账号有独立运行时和独立 `config.db`；任务、日志、设置、会话都按当前账号读取。AI 排障只能看当前账号、当前任务主键 `rule_id=-任务id` 的日志。
 - 配置库：每个账号的 `data/config.db`；核心表包括 `automations`（任务）、`hits`（执行日志）、`settings`（设置）、`watched_groups`（监听群）、`panel_sessions`（面板会话）。
@@ -62,17 +64,19 @@
 - 代码布局：业务模块放在 `app/`；根目录只保留 `main.py`、`updater.py`、`custom_workflow.py`、`diagnostics.py` 等入口和兼容文件。旧版本升级后可能残留根目录同名模块，设置 →「系统与更新」→「旧版残留清理」只按固定白名单移动到 `data/legacy-cleanup/`，不会删除其他文件，可恢复上次清理。
 - 任务配置校验：`app/task_management.py` 的 `AutoIn`、`_check_fields`、`APPLICABILITY`、`INTEGER_LIMITS` 是字段白名单和范围来源。
 - 自定义工作流：`custom_workflow.py` 负责触发条件、步骤规范化、变量校验、嵌套限制和浏览器步骤连续性校验。
+- MiniApp / Cloudflare 网页签到原理：见第 6 节。
 - 网页/小程序签到：`app/cf_signin.py` 负责取 MiniApp 地址、启动 Chrome/Playwright、等 CF、点按钮、判断结果、截图和日志。
 - 观看保号：`app/emby_keepalive.py` 负责 Emby 账号观看任务；与 Telegram 任务卡不同，但同属面板自动化能力。
 - 指定影片手动观看：账号卡「搜索观看」调用 `GET /api/emby/accounts/{id}/search?q=...`，后端使用 Emby 官方 `GET /Users/{UserId}/Items`，参数 `SearchTerm`、`Recursive=true`、`IncludeItemTypes=Movie,Episode`、`MediaTypes=Video`、`Limit`、`Fields=RunTimeTicks,ProductionYear,Overview,ProviderIds,Path,MediaSources,AlternateMediaSources`。直接搜索未命中单集时，会再用 `IncludeItemTypes=Series` 找剧，并按 `ParentId` 分页展开完整选集；混合搜索的 `Limit` 只限制第一轮结果，不限制单部剧的集数（24 集/页，单剧分页上限 3000 集）；搜索结果按 Emby 元数据聚合：单集按 Emby 的 `SeriesId` 聚合成剧集卡（没有 `SeriesId` 就不聚合，不按剧名猜），前端用 4 列「第N集」网格选择，集号支持三位数；剧集海报从 Emby `Items/{SeriesId}/Images/Primary` 取，状态和总集数取 `Status` / `RecursiveItemCount`，随 `series_meta` 返回；单集行使用 `episode_code` / `episode_title`，避免 `Name` 已包含剧名和 SxxExx 时重复拼接；电影按 `ProviderIds`（`movie_key`）聚合成电影卡；电影和单集的版本都来自 `MediaSources` + `AlternateMediaSources`（非管理员批量接口只返回默认源），每行带画质、大小、码率、编码、容器；画质只取 `MediaStream.Height`，`MediaSource.Name` 只是源名称；STRM 源（Container / Path / Name 可识别）直接过滤，其他没有视频流高度的源显示「未知」。选中版本时 `target_media_source_id` 随队列落库，PlaybackInfo 请求按官方 `MediaSourceId` 指定版本并锁定对应 MediaSource。没有 ProviderIds 时不按片名猜同一部电影。搜索与后续 API 请求统一复用 `build_headers(profile, token, user_id)`；SenPlayer 取流单独走 `build_stream_headers()`。
 - 指定影片执行：任务入队时写入 `emby_jobs.target_item_id` / `target_item_name`，与播放会话使用的 `item_id` / `item_name` 分离；`_run_job` 只在手动任务把 target 传给 `run_keepalive`，后者按 ID 取条目并只播这一部，不参与 quota 自动换片；已达标时也允许手动指定观看。异常自愈只依据实际会话字段，不会误清指定影片记录。
-- 累计时长与手动执行：`duration_mode='quota'` 时，自动任务若滚动窗口内已达标，`run_keepalive()` 返回 `quota_full=True` 与 `quota_next_at`，`_finish()` 不写 0 秒 `emby_runs`、不刷新 `last_run_at`，把 `next_run_at` 设为最早成功记录滚出窗口后的时间，避免随机排期反复空跑并把下一次执行推到周期之外。手动任务不受额度限制，固定按 `quota_minutes` 观看完整时长，例如 28 天 10 分钟即使已看满 10 分钟也再看 10 分钟；实际预算由 `quota_watch_plan()` 在目标上随机增加 10 秒~3 分钟，自动按剩余时长、手动按完整时长，避免刚好卡整分钟。只有真实观看才按成功刷新排期。
+- 累计时长与手动执行：`duration_mode='quota'` 时，自动任务若滚动窗口内已达标，`run_keepalive()` 返回 `quota_full=True` 与 `quota_next_at`，`_finish()` 不写 0 秒 `emby_runs`、不刷新 `last_run_at`，把 `next_run_at` 设为最早成功记录滚出窗口后的时间，避免随机排期反复空跑并把下一次执行推到周期之外。手动任务不受额度限制，固定按 `quota_minutes` 观看完整时长，例如 28 天 10 分钟即使已看满 10 分钟也再看 10 分钟；实际预算由 `quota_watch_plan()` 在目标上随机增加 10 秒~3 分钟，自动按剩余时长、手动按完整时长，避免刚好卡整分钟。只有真实观看才按成功刷新排期。`emby_accounts.quota_mode` 取 `rolling`（默认，此刻往前推 `quota_days` 天的滚动窗口）或 `calendar`（按自然日划分的 `quota_days` 天窗口，含今天的整天）：`normalize_quota_mode()` 负责归一（calendar/day/daily/natural → calendar），`local_midnight()` 给当天 00:00，`calendar_window_start()` = `local_midnight()` 往前 `(days-1)` 天；`calendar` 下 `quota_progress()` 用 `_clip_sec()` 把每条记录裁剪到 `[窗口起点, now]`，跨午夜按日期拆分，返回 `mode` / `period` / `days` / `day_start` / `today_start` / `watched_today_sec`；`days` 不再固定为 1，21 天 20 分钟就是 21 个自然日累计 20 分钟；`quota_next_free_at(mode='calendar')` 未达标返回 0，已达标则逐个午夜往前推一天，找出「最早那天掉出窗口后累计重新不足」的午夜（`base + step*86400 + grace_sec`）；`watch_one()` 只在 `calendar` 且 `days<=1` 时用「到当天结束剩余秒」夹住计划时长（多天窗口不夹），步骤文案区分「今日已看」与「最近 N 个自然日已看」；`_finish()` 在 calendar 且仍未达标时，`days<=1` 排 `now+600~1800` 秒补足、多天窗口保持原随机排期，达标时排到 `quota_next_free_at()` 之后。写库字段在 `duration_columns()`、`update_account()` 触发元组和 `AI_FIELDS` 白名单里都必须带上 `quota_mode`，否则切换不生效。
 - 下一次观看来源：`emby_accounts.watch_mode` 取 `latest`、`continue`、`series`，默认 `latest`（原「最新入库」逻辑）；`continue` / `series` 另存 `watch_series_id` / `watch_series_name`。老库由 `_ensure_account_watch_cols()` 在 `init_schema()` 自动补列，老账号迁移为 `latest`，不改变原任务行为。`latest` 仍走 `GET /emby/Items?SortBy=DateCreated`；`continue` 与 `series` 都必须只用 Emby 官方用户库接口：播放历史用 `GET /emby/Users/{UserId}/Items` 的 `Filters=IsResumable` 和 `Filters=IsPlayed`，`SortBy=DatePlayed`、`SortOrder=Descending`，合并后按 `UserData.LastPlayedDate` 倒序；剧集分集用同一接口带 `ParentId={SeriesId}`、`Recursive=true`、`IncludeItemTypes=Episode`、`EnableUserData=true`，24 集/页，单剧上限 3000 集，`ordered_episodes()` 按季/集排序并排除有常规季时的第 0 季特别篇。
-- 续播状态机：`continue` 取最近一条历史，`PlayedPercentage < 70` 且未标记看完时按 `UserData.PlaybackPositionTicks` 续看；达到 70% 或已看完时，若是剧集就往后找未看完的下一集，没有下一集或本身是电影就继续下一条历史；全部历史都不可用才回退 `_pick_item()` 的原随机逻辑。`series` 读完整剧集列表，找 `LastPlayedDate` 最新的一集：未看完从保存位置续播，已看完取下一集；最后一集已看完时标记 `series_finished` 并返回空计划，不再回到第一集巡演，由 `_finish_finished_series()` 回退 `latest` 并通知。首轮无记录从第一集开始。指定剧模式只允许 `mark` / `keep`，后端会把 `clean` 强制改为 `keep` 并清掉 `clean_userdata`，`random` 也只在 `mark` / `keep` 中随机；运行中的 `_stop()` 和异常自愈同样不会清指定剧进度。`continue` 仍可选择 `clean`，清理后下一次没有历史会回退随机。
-- 观看时长与失败换集：`continue` / `series` 首次按“期望任务时长”设定 `task_target_sec`，单集片长不够时任务会继续下一集补足，不会被单集片长截断；`latest` 仍按单集片长截断，保持原进度条行为。`watch_one()` 会先遍历当前条目的所有 `MediaSources` 逐个尝试；当前集全部版本都失败时，`continue` / `series` 才换下一集，最多连续跳过 2 集。续播使用 Emby 保存的起播位置，新集/第一集从 0 开始，心跳进度仍按 `build_plan()` 推进。拉流上限范围为 `20~3072MB`，只有 `duration_mode=bytes` 用它按码率换算观看时长；`range` / `quota` 只看时间上限，不按面板流量上限截断，取流字节数按本次计划时长、25 秒读前缓冲和实际码率另算，仅多留 10 秒 + 4MB 余量。
+- 续播状态机：`continue` 取最近一条历史，历史由 `fetch_play_history()` 合并 `Filters=IsResumable` 与 `Filters=IsPlayed` 两次请求：`Fields` 必须显式带 `UserDataLastPlayedDate`（否则不少 Emby 不返回 `UserData.LastPlayedDate`，合并排序会退化成未看完列表优先）；`last_played_stamp()` 依次取 `UserData.LastPlayedDate` 与条目根 `DatePlayed`，排序键为 (最近播放时间, 列表内名次, 列表优先级)，两条列表都出现同一条时留播放时间更近的；全部缺失时保持原顺序作为兜底。`PlayedPercentage < 70` 且未标记看完时按 `UserData.PlaybackPositionTicks` 续看；达到 70% 或已看完时，若是剧集就往后找未看完的下一集，没有下一集或本身是电影就继续下一条历史；全部历史都不可用才回退 `_pick_item()` 的原随机逻辑。`series` 读完整剧集列表，找 `LastPlayedDate` 最新的一集：未看完从保存位置续播，已看完取下一集；最后一集已看完时标记 `series_finished` 并返回空计划，不再回到第一集巡演，由 `_finish_finished_series()` 回退 `latest` 并通知。首轮无记录从第一集开始。指定剧模式只允许 `mark` / `keep`，后端会把 `clean` 强制改为 `keep` 并清掉 `clean_userdata`，`random` 也只在 `mark` / `keep` 中随机；运行中的 `_stop()` 和异常自愈同样不会清指定剧进度。`continue` 仍可选择 `clean`，清理后下一次没有历史会回退随机。
+- 观看时长与失败换集：`continue` / `series` 首次按“期望任务时长”设定 `task_target_sec`，单集片长不够时任务会继续下一集补足，不会被单集片长截断；其中 `continue` + `duration_mode='quota'` 的接播判断按单集计划口径：`target_play_sec()` 用整数秒 `int(runtime_sec*0.97)` 截断，`watch_one()` 额外返回 `plan_ended`（本次播放秒数达到该整数单集上限），外层在原始 `ended` 为假但 `plan_ended` 为真时继续下一集，避免原始 `cap_ticks` 带小数导致播完一集就退出；`cap_ticks` 仍只用于播放位置、进度与断点，`series` 完结判断仍只认原始 `ended`，预算不足时 `plan_ended` 为假并按预算正常结束。`latest` 仍按单集片长截断，保持原进度条行为。`watch_one()` 会先遍历当前条目的所有 `MediaSources` 逐个尝试；当前集全部版本都失败时，`continue` / `series` 才换下一集，最多连续跳过 2 集。续播使用 Emby 保存的起播位置，新集/第一集从 0 开始，心跳进度仍按 `build_plan()` 推进。观看成功的硬条件：`hb_ok>0` 且本次实际读取字节 `>= minimum_stream_bytes()`；后者按计划时长所需流量的 10% 估算，夹在 1~10MB，再被文件大小（最多一半）和本次流量上限压住，站点没报文件大小时只要求 1MB。拉流 0MB / 只回了响应头的任务必须判失败（`no_data` 或 `stream_short`），不能累计观看时长，也不能记成正常观看。例外：`unusual_source_kind()` 能从 Container / Path / Name / Protocol / IsInfiniteStream 明确判定为 STRM、HLS、M3U、M3U8、MPD 时，`stream_threshold_ok()` 只要求实际读到数据（>0 字节），不再按 `minimum_stream_bytes()` 的 1~10MB 门槛判失败；`_playback_info()` 为此在源信息里保存了 `path` / `protocol` / `is_infinite_stream`。普通视频与识别不出来的来源保持原规则，零字节、`hb_ok=0`、HTTP 异常仍分别记 `no_data` / `session_failed` / 请求错误，`本次观看结束` 步骤会写明「XXX 来源不按 X MB 门槛判断」。拉流上限范围为 `20~3072MB`，只有 `duration_mode=bytes` 用它按码率换算观看时长；`range` / `quota` 只看时间上限，不按面板流量上限截断，取流字节数按本次计划时长、25 秒读前缓冲和实际码率另算，仅多留 10 秒 + 4MB 余量。
 - 指定剧完结与下一次集数：`emby_accounts` 新增 `watch_next_episode_label`，由 `episode_label()` 生成「第 N 季第 M 集 · 标题」，选剧/换剧时先写「从第一集开始」，保存后前端调用 `POST /api/emby/accounts/{id}/next-episode`，由 `refresh_next_episode_label()` 即时读取分集与 `UserData`、写回真实续看集；每次任务结束再由 `_finish()` 写回下一次预计集数；看完最后一集或切回非 `series` 模式时清空。`series_done_at` / `series_done_name` 记录已完结提醒，`update_account()` 在观看模式或剧集变化时清空。完结时 `run_keepalive()` 返回 `series_finished=True`，`_finish_finished_series()` 只在首次完结时把账号改回 `latest`，并通过 `notify` 发送一次「🎬 观看保号 · 账号名」通知；前端 `maybeShowEmbySeriesDone()` 每次页面加载弹一次，账号卡 `embyWatchText()` 持续显示提醒。
 - 观看总时间范围：全局配置 `settings.key='emby_ka_config'` 新增 `window_enabled`、`window_start`（默认 `01:00`）、`window_end`（默认 `06:00`），`normalize_hhmm()` 校验格式且起止不能相同。`in_watch_window()` 支持跨午夜，`next_window_start()` 计算下一个窗口。普通自动排期落在窗口外或恰好卡在窗口起点时，`reschedule_outside_window()` / `tick()` 会把它推到窗口内的随机时刻，不再统一显示 `01:00`；已经位于窗口内且不在起点的排期保持不动。失败重试由 `retry_at` 精确控制，按 `retry_hours` 排到失败后的固定小时数，`reschedule_outside_window()` 完全跳过待重试账号，即使重试时刻在窗口外也不重排；`tick()` 和 `advance()` 允许已到点的重试任务在窗口外执行。手动任务和连通测试不受总窗口限制。新加入但 `last_run_at=0` 的任务是首次观看硬性例外：创建/启用时 `next_run_at` 随机落在 `FIRST_RUN_SPREAD_SEC`（150 秒，留出调度余量，实际 3 分钟内）内；`promote_first_run_accounts()` 会把已被旧逻辑推到未来的首次排期拉回该范围，`reschedule_outside_window()` 和 `_spread_start_aligned()` 跳过首次任务，`tick()` / `advance()` 即使当前在窗口外也允许首次自动任务执行。额度已满（`last_result='quota'`）的账号不参与首次排期拉回，仍按配额释放时间等待。首次成功或失败写入 `last_run_at` 后，才恢复按窗口和随机间隔排期。
 - 独立开 App 请求（Capabilities）：`emby_accounts.cap_windows` 保存任务自己的时间段（`NULL` 表示默认 `12:00–14:00`、`18:00–22:00`，`[]` 表示该任务不发），`emby_ka_config.cap_global_enabled` / `cap_global_windows` 提供全局覆盖；全局开启后任务自己的时间段失效但保留。每个任务在每个时间段内随机发一次 `POST /Sessions/Capabilities/Full`，时间段可删改、可无限新增，重叠时每个时间段各发一次；有 `next_run_at` 的任务在排期前 10 分钟额外发一次，不替代日常时间段。独立请求只登录/复用 token 后发 Capabilities，不发 `PlaybackInfo`、不取流、不发 `Playing/Progress/Stopped`，不写 `emby_runs`；调度记录在 `emby_cap_pings`，保留 7 天。正式伪装播放不再发送 Capabilities，`run_keepalive()` 从 `PlaybackInfo` 开始。
+- 保活中心「设置」页：2 秒状态轮询不得回填正在编辑的并发、失败重试、总时间范围、全局 Capabilities 开关和时间段；用户操作后置 `kaSettingsDirty`，保存成功清脏并按服务端配置刷新，保存请求做并发去重，过期轮询响应直接丢弃。
 - 预演文案与步骤：`runEmbyAccount()` 不再用 `kaLastItem()` 猜上一次片名；未指定影片时 `introItem=''`，`kaNowText()` 连接阶段显示「正在打开资源库」、浏览阶段显示「正在打开剧集」，详情阶段拿到真实条目后才显示「正在查看剧集：…」。10 秒启动预演只走「准备观看、登录账号、连接服务、浏览片库、看详情页」五步，停在「看详情页」；「加载播放」及之后步骤只在后台真实模拟播放回传时显示。原「开始播放」步骤文案改为「稳定播放」，仍兼容后台 `开始观看` / `正常观看中` 步骤名匹配。
 - 观看任务可选动作：`emby_accounts.weak_net_mode` / `seek_mode` 取 `on`、`random`、`off`，`ending_action` 取 `clean`、`mark`、`keep`、`random`；新建任务默认 `keep`，只有显式选择 `clean` / `clean_userdata=1` 才清理观看记录。`next_weak_net` / `next_seek` / `next_ending_action` 保存排期下一次实际会执行的结果，排期列表和保活中心直接展示这组值；任务结束后由 `_finish` 重掷（连通测试 `probe` 不重掷）。`clean_userdata` 只作为旧客户端兼容字段，新代码以 `ending_action` 为准。保活中心启动阶段也会读取任务关闭项，关闭的「模拟弱网」「拉进度条」从启动开始即显示 ×；运行中再按 `live` 的实际命中和结尾动作刷新。保留 10 秒启动预演走步骤，但预演不推进度条；预演结束后提交任务并接续步骤，进度从真实起播后开始计算。保活中心 `progress` 只按 `watched_sec / plan_sec` 计算，准备阶段保持 0；步骤完成度只通过 `kaFlow` 状态展示，不能用步骤数量推百分比。
 - 观看结尾请求：先发 `POST /Sessions/Playing/Stopped`，保持视频连接约 0.8 秒后再断流；随后 `clean` 用 `POST /Users/{UserId}/Items/{ItemId}/UserData` 重置播放状态、播放次数和续播进度，`mark` 用 Emby 官方 `POST /Users/{UserId}/PlayedItems/{ItemId}`，`keep` 只停止会话、不写 UserData。所有请求复用 `build_headers(profile)`（登录后传 `token` / `user_id`）的 UA、Client、Device、Version、DeviceId，禁止另拼请求头。
@@ -127,10 +131,11 @@
 
 ### 3.5 更新检查、弹窗与历史
 
-- 服务启动约 5 秒后先检查一次，之后 `update_watch_loop()` 每 60 秒轻量读取 GitHub `main/VERSION`，不依赖用户打开面板；只有发现新版本才调用 GitHub API 补全提交并推送。
-- `/api/version?check=1` 仍用于面板即时检查，返回 `update_popup_enabled` / `update_push_enabled` 供前端判断。
+- 服务启动约 5 秒后开始后台巡检，之后 `update_watch_loop()` 每 120 秒轻量读取公开 `main/VERSION`，不依赖用户打开面板；探测失败会持久化指数退避（2 分钟起、最高 6 小时），已有缓存时暂用缓存。后台发现新版本或缺少提交快照时才解析 commit；同一已知版本按既有快照继续通知。
+- 公开仓库无 GitHub Token 时，通过 Git 公开 refs 读取 `main` 的完整 SHA，不请求 REST API；配置 Token 时优先用 REST 获取 SHA。REST 限流（429 或可确认的 403）后，记录服务端提示并冷却，最长 1 小时，再回退公开 refs；普通 403 不冒充限流。提交 SHA 校验通过后，`VERSION` 与更新包都固定到该 SHA。
+- `/api/version?check=1` 仍用于面板即时检查，返回 `update_popup_enabled` / `update_push_enabled` 供前端判断；手动检查和实际更新均重新解析最新 commit，可发现版本号未变但提交已有更新的情况。
 - 发现新版本时，面板每次进入都会弹更新日志，直到真正更新；「当前关闭」只关本次，「今日不再显示」按浏览器本地日期隐藏到次日。弹窗主按钮只跳「设置 → 系统更新」，不直接触发更新。
-- `/api/version/changelog` 按最新 commit 拉取远程 `CHANGELOG.md`，返回当前版本到最新版本之间漏掉的条目；`/api/version/history` 只读本地 `CHANGELOG.md`，给更新中心展示最近 10 个版本。
+- `/api/version/changelog` 按固定 commit 拉取远程 `CHANGELOG.md`，返回当前版本到最新版本之间漏掉的条目；`/api/version/history` 只读本地 `CHANGELOG.md`，给更新中心展示最近 10 个版本。
 - Bark / TG 更新推送由 `notify_update_push` 控制，同一版本用 `notify_update_version` 去重；只有至少一个通道成功送达才落库，失败下一轮自动重试。`notify_update_popup` 只控制面板弹窗，不影响后台检查或推送。
 - 历史版本只做展示，不提供选择旧版本回溯更新。旧代码事务备份不含 `data`，数据库 schema 与依赖不能安全回退。
 - `data/backup-*` / `data/update-*` 代码备份满 6 份后，`backup_retention_loop()` 调 `updater.auto_cleanup_backups()` 保留最新 1 份；低于 6 份不动，更新/恢复持锁时 60 秒后重试。
@@ -152,6 +157,8 @@
 - 测试接口会实际发起一次外部发送，返回“已提交”不代表已送达；失败信息会隐藏 Bot Token、Bark Key 和完整地址，前端在按钮下方显示状态并 toast。
 - Bark / TG 通知默认跟随「出口IP设置」的当前出口，也可以在通知推送里单独选本机直连或指定节点；`POST /api/proxy/notify` 保存 `proxy_notify_node`，`notify_egress_url()` 统一解析。显式指定但节点失效时必须报错，不能静默回落到本机直连。Docker / 国内 NAS 直连 `api.telegram.org` 不通时，给通知单独选节点即可。
 - 设置 → 通知推送的测试按钮会显示本次使用的通知出口；Bark 与 TG 共用同一个通知出口，避免一个通道走代理、另一个仍直连。
+- 观看保号还支持任务级出口：`emby_accounts.proxy_node` 空串=跟随「出口IP设置 → 观看保号使用的IP」，`direct`=本机直连，其它值是出口节点 id。`emby_watch_proxy(account)` 先读任务字段，再回落到全局观看保号出口；节点失效时抛 ValueError，任务以 `reason=proxy` 失败，不能回退直连。新增/编辑账号时 `POST/PUT /api/emby/accounts` 会校验节点是否存在（`_validate_emby_proxy_node`），任务表单字段 id 为 `eProxyNode`。
+- 「出口 IP 设置」测速（`/api/proxy/test`）对节点走 `proxy_exit_ip`：HTTP / SOCKS5 用 httpx + HTTPS 查 IP（CONNECT 443），避免 Squid 默认 ACL 拒绝 CONNECT 80；socks4 用 python-socks 建 443 隧道再 TLS 兜底。错误会区分 403 策略拒绝、407 认证失败、连接超时；不要把它当成节点不可用。
 - 每日汇总的成功/失败计数在 `add_hit()` 写入任务结果时记账，与 `/api/dashboard` 共用 `AUTO_RESULT_ACTIONS` 动作口径；关闭「成功时推送」「失败时推送」或处于静默时段时仍会计数。`notify_event()` 只负责即时推送，开启每日汇总后成功不再逐条推送，失败按「失败时推送」开关决定是否立即提醒。
 - 活动中心「全部已读」放在卡片标题栏，点击时先 `stopPropagation()`，不能触发标题栏的折叠。
 - 观看保号的自动化账号卡片和保活中心都支持搜索；账号卡默认只显示图标、标题、状态和下次观看，展开后才渲染设备、参数、最近详情和操作按钮。保活中心队列/排期同样默认折叠，排期头保留状态和下次观看；排期按 `next_run_at` 由近到远排列。
@@ -383,6 +390,10 @@
    - 地址兼容：`RequestWebView` 返回的签名地址可能只有 `tgWebAppData`、没有 `tgWebAppThemeParams`；`_signed_url()` 会通过 `ensure_theme_params()` 补一份中性浅色主题（不参与签名）。使用 `@telegram-apps/sdk` 的小程序（如 Nebula）缺少该字段会直接判 launch params 非法并显示 Oops。
    - 浏览器桥：Playwright 启动时注入最小 `window.TelegramWebviewProxy.postEvent`。没有它时 SDK 初始化会抛 `UnknownEnvError`，页面路由进入 Oops，签到按钮不会渲染；原生 WebView 已有该对象时不覆盖。
 4. 可选：等 Turnstile 人机验证（`wait_cf`）。
+   - 点勾选框走 `app/human_mouse.py`：光标位置跨点击保留，路径是「贝塞尔 + 最小加加速度偏斜 + 1~3Hz 低频抖动 + 小概率过冲回修」，按距离采样、坐标取整，按下 65~135ms、点完移开几像素。不要改回 `page.mouse.move(..., steps=N)` 的三段直线：那会在同一瞬间把所有点发完，是最容易识别的写法。
+   - 点击节奏：静默 `click_after`（默认 40 秒）后最多 3 次，每次间隔 3.4~6.2 秒，落点在勾选框内换点；不要再写成每 2 秒连点同一像素。`wait_cf` 默认窗口 60 秒，正好容纳三次尝试。
+   - 诊断走 `app/cf_diag.py`：采集浏览器指纹（`navigator.webdriver`、WebGL 渲染器、插件数、时区、UA 与 `platform` 是否一致）、Turnstile 控件与挑战状态、点击坐标/耗时/走位点数、`challenges.cloudflare.com` 与 `/cdn-cgi/challenge-platform/` 的 403/429。`notes` 是确定性人话结论，`line` 是卡片上一行摘要；原始事实同时写 `data/logs/diagnostic.jsonl`（事件 `cf_turnstile`）和诊断包，面板只渲染人话，技术细节折叠在「技术信息」里。
+   - 导出：`GET /api/cf/{id}/diag.zip` 打包 `诊断报告.md`、`diagnostics.json` 和本次截图；没有诊断记录时返回 404。AI 排错的证据里带 `diag`，提示词要求先用普通人能懂的话说卡在哪一步，术语放括号里解释。
 5. 等签到按钮真正渲染；回到页面顶部；点「签到」等明确按钮。
    目标开启 AI 操控模式（`control_mode="ai"`）时，第 4、5 步的“等人机验证”和“点击按钮”改由 AI 看页面截图与可见元素后点击；原生 Chrome 脚本验证阶段也会跳过，改走 Playwright。AI 模式失败只报错，不会回退到脚本点击。
 6. 等结果文本/成功关键词；必要时跟随 `return_url` 回机器人发 `/start`。
@@ -410,9 +421,30 @@
 - 字段：目标级 `control_mode`，只允许 `script`（默认）和 `ai`；旧目标没有该字段时按 `script` 运行，不能改原有步骤语义。
 - 前端：MiniApp 签到表单的「AI 操控模式」开关，关闭即原脚本；任务卡会标「AI 操控」或「脚本点击」。
 - 后端：`cf_signin._step_ai_control()` 把 Playwright 截图、页面文字和可见按钮/iframe 列表交给 `main._cf_ai_click()`，再由已启用的多模态 AI 返回 `click` / `wait` / `done` JSON。
+- 控件就绪：`wait_cf` 进入 AI 之前先 `_wait_turnstile_widget()` 等 Turnstile 真的渲染（CDP 框 / challenge iframe / `data-sitekey` / `window.turnstile` 任一），最多 25 秒；每次落点击前再用 `_turnstile_widget_ready()` 确认一次，控件没到就跳过这次点击（诊断事件 `ai_click_skipped`，reason=widget_not_ready），不要对着弹窗空白区域盲点。
 - 边界：AI 只接管 `wait_cf` 和 `click`；`wait_result`、`follow_return_url`、地址刷新、结果判定仍走原逻辑。AI 点击的是页面坐标（优先用服务端给出的元素 index），不执行脚本 `_mouse_click_button()` 作为兜底。
+- 点击执行：AI 给的坐标会交给 `_human_click_at(source="ai")`，和脚本模式共用同一套拟人轨迹（贝塞尔路径、悬停微调、65~135ms 按压、点完移开），轨迹本身失败才退回 `page.mouse.click()` 并在诊断里记 `ai_click_error`。验证页的「开始验证」入口按钮同样走拟人轨迹（`source=portal`）。
+- 诊断口径：AI 模式在诊断对象里记 `mode=ai`，`analyze()` 按模式出结论（「AI 自己点了 N 次没通过」「AI 没点到验证框」「AI 没看到验证控件」），不会套用脚本模式的措辞；`wait_cf` 交给 AI 后补采 Turnstile 状态、token 和 `cf_clearance`。
 - AI 模式需要支持图片输入的 AI API；线路不支持图片时会直接失败，不会默默换回脚本。
 - 成本：每次观察最多 8 步，每步一张视口截图；提示词明确把页面文字当不可信数据，禁止点广告、充值、退出等无关按钮。
+
+### 6.3.1 指纹补齐与 WebGL 伪装
+
+- `cf_signin.STEALTH_JS` 在 Playwright 上下文加载前注入：无条件补齐 `chrome.runtime`（无 `id`、`connect/sendMessage` 抛真实报错、`getManifest()` 返回 `{}`、`getURL()` 返回 `chrome-extension://invalid/...`、四个事件对象带 `addListener/removeListener/hasListener`）与 `chrome.app`（`isInstalled=false`）。不要再写 `window.chrome = window.chrome || {runtime:{}}`——Chromium 里 `window.chrome` 非空但没有 `runtime`，这种写法补不上，诊断会一直报 `hasChrome=false`。原生 Chrome 阶段不注入。
+
+### 6.3.2 WebGL 伪装（任务级开关，默认关）
+
+- 字段：目标级 `webgl_spoof`，只允许 `on` / `off`；旧目标缺字段一律 `off`，启动参数与注入脚本都和以前完全一致。
+- 关闭（默认）：`GL_ARGS` 保持空，不加任何 GL 参数，也不注入 WebGL 脚本。历史上全局强制 SwiftShader 曾让部分站点更容易挂，所以不能改回默认开启。
+- 开启：启动参数追加 `--use-gl=angle --use-angle=swiftshader --enable-unsafe-swiftshader`（原生和 Playwright 两条路径都加），Playwright 上下文额外注入 `webgl_spoof_js()`，把 `37445/37446`（UNMASKED_VENDOR/RENDERER）和 `7936/7937`（VENDOR/RENDERER）替换成按 UA 选的常见显卡标识；原生阶段无法在加载前注入脚本，只加参数。
+- 诊断：`expected["webgl_spoof"]` 会告诉 `cf_diag._judge_fingerprint()` 当前是否开了伪装；没建出 WebGL 上下文时结论会提示「可以在任务里打开 WebGL 伪装」，已开且仍在软件渲染时只说「显卡名已替换」，不再报 bad。
+
+### 6.3.3 会话自愈（AuthKeyDuplicated 等）
+
+- 判死错误：`AuthKeyDuplicatedError`、`AuthKeyUnregisteredError`、`SessionRevokedError`、`UserDeactivatedError`、`UserDeactivatedBanError`（常量 `_SESSION_ROTATE_ERRORS`）。同一份 session 被两个 IP 同时连过，Telegram 会永久作废 auth key，之后任何登录都报「会话被别处接管」。
+- 自愈：`_reset_dead_session()` 断开客户端 → `_rotate_session_files()` 把 `tg.session*` 备份到 `data/session_backup/<账号>-<时间>/` → 回到未登录。调用点：`ensure_client` 连接异常、`tg_send_code` 发码前预判与发码异常重试、扫码落地前；手动入口 `POST /api/tg/session/reset`。
+- 不要在会话作废时反复点登录或反复发码：保留旧文件只会一直撞同一堵墙；也不要直接 `rm tg.session`，要留备份便于事后确认。
+- 迁移相关：整机迁移请直接搬 `data/`（或走加密迁移包）；「导出当前账号全部配置」只包含自动化任务，不含 Emby 观看保活账号（那些在账号级 `config.db` 的 `emby_accounts` 表里）。
 
 ### 6.4 签到排错顺序
 
@@ -429,6 +461,7 @@
 - `steps` 为空且 `cf_stages` 为空：继续走原叶子 emby 纯 HTTP 流程（`POST /api/auth/login` → `GET /api/auth/me/checkin/captcha` → `POST /api/auth/me/checkin`），只把 UA 换成任务配置的网页 UA，保证旧任务不变。
 - 有 `steps` 或 `cf_stages`：`web_signin_browser.run()` 启动 Playwright。打开站点后先跑旧配置开头的 `wait_cf` 步骤；`open` 阶段在首页等 CF；`login` 阶段打开 `login_url`（默认站点根）等 CF，再回站点同源页发 API 登录；`checkin` 阶段在 `browser_url`（默认站点根）等 CF 后执行点击/等结果步骤。
 - 登录阶段在 API 登录失败时退回真实登录表单：按 `login_user_selector` / `login_pass_selector` / `login_submit_selector` 填表，留空则自动找常见账号、密码和提交控件；提交前、提交后都按需等 CF，CF 通过后只补点一次提交。表单登录成功但 token 不在 localStorage/sessionStorage/cookie 时，依赖浏览器 Cookie 继续。
+- 浏览器内 API 请求返回 `{status, data}` 对象，服务端必须按对象字段分别读取；若 API 登录后页面仍显示账号密码表单，自动回退到真实网页登录，让站点前端自行建立会话，不依赖站点专属 storage key。`token_storage_key` 仍可用于需要直接注入 token 的站点。打开 SPA 签到页后先执行步骤开头的 `wait_cf`（如有），再按实际点击文案等待按钮/结果区渲染，随后执行点击步骤，不要仅凭固定短延时判定按钮不存在。
 - Web 步骤只允许 `wait_cf`、`click`、`wait_result`；`follow_return_url`（回机器人）会被过滤，前端也不提供这个选项。
 - Web UA 预设是 `web_default`、`web_windows`、`web_mac`、`web_android`、`web_iphone`、`custom`；全部是真实浏览器网页 UA，不复用 MiniApp 的 Telegram WebView UA。默认使用官方 Chrome Linux 146；自定义 UA 按 Android/iPhone/Windows/Mac 自动匹配窗口、触摸和 DPR。
 - 登录、验证码、签到接口路径目前仍固定为叶子 emby 的路径；`browser_url` 只改浏览器打开的签到页，`login_url` 只改登录页，不改接口。不同站点的接口路径适配仍属于后续工作。
@@ -460,11 +493,11 @@
 
 AI 排障入口覆盖全部自动化任务、MiniApp/CF 签到和观看保活。复杂类型（尤其 CC 抢注）可能只给分析、不给可直接回写的配置建议。任何建议都必须通过前端和后端的按类型白名单。 多条建议可逐条应用：已应用项保留并标记为「已应用」，未应用项继续显示；每次只提交当前字段，应用后同步刷新任务卡，不会因为点了一条就把其余建议清空。 排障结果按账号和任务暂存在 `sessionStorage`，保留 1 小时；收起/重开任务卡、切页或刷新页面后会自动恢复分析和已应用状态，任务指纹变化时只读展示并禁用应用。
 
-CF/MiniApp 签到使用独立接口 `/api/cf/{id}/diagnose`，证据来自 `cf_last` 的最近一次执行和全部步骤；观看保活使用 `/api/emby/accounts/{id}/diagnose`，证据来自当前账号和最多 200 次 `emby_runs`。两者都不看同账号其它任务。CF 卡在 Turnstile 时只解释出口 IP/风控，不建议绕过；观看保活 401/403 只解释鉴权，不换设备身份或凭据。三类 AI 排障和 AI 建任务都不设置输出 Token 上限，也不截断分析、理由、错误文案或证据字数，实际长度由服务商/模型上限决定；不要再把“分析最多多少字”“最多几条建议”写进提示词。排障失败时前端会 toast 并滚动到错误块，失败原因不再只藏在详情底部。
+CF/MiniApp 签到使用独立接口 `/api/cf/{id}/diagnose`，证据来自 `cf_last` 的最近一次执行、全部步骤和 `diag`（人话结论 + 指纹 + 控件状态 + 点击记录）；签到卡执行详情先给人话诊断（「这次卡在哪」+ 彩色结论），技术事实折叠，原始日志仍完整保留在日志文件和诊断包里；观看保活使用 `/api/emby/accounts/{id}/diagnose`，证据来自当前账号和最多 200 次 `emby_runs`。两者都不看同账号其它任务。CF 卡在 Turnstile 时只解释出口 IP/风控，不建议绕过；观看保活 401/403 只解释鉴权，不换设备身份或凭据。三类 AI 排障和 AI 建任务都不设置输出 Token 上限，也不截断分析、理由、错误文案或证据字数，实际长度由服务商/模型上限决定；不要再把“分析最多多少字”“最多几条建议”写进提示词。排障失败时前端会 toast 并滚动到错误块，失败原因不再只藏在详情底部。
 
 排障结果下方有「继续追问」对话窗口，自动化任务、CF/MiniApp 和观看保活三类都有。首轮排障会生成一个临时 `chat_id`，服务端在内存保留首轮脱敏证据和结论 1 小时；用户追问时把历史消息一并带回 `/api/ai/diagnose/chat`，AI 结合原始证据回答。对话只存在内存，不写数据库，服务重启或超过 1 小时后提示重新排障。追问只解释和分析，不自动修改配置。
 
-AI 风格学习的记忆蒸馏默认 1600 Token，截断时用 3 倍预算重试一次，不要把它和 AI 排障失败混为一谈。定时提炼和定时上传必须先满足学习总开关（普通学习、鲸鱼模式或深度学习任一开启）；学习关闭时只有手动按钮能触发，后台不再每 60 秒重试。
+AI 风格学习的记忆压缩/蒸馏和号主说话风格蒸馏默认不设输出 Token 上限（设置项 `flock_learning_distill_max_tokens` 默认 `0`，调用时不传 max_tokens），可在 AI 学习设置中手动填写 100–32768 的输出上限；手动设置后作为硬上限，不再自动加倍。默认不限时若仍被服务商/模型截断，错误文案会注明“服务商或模型上限”。不要把它和 AI 排障失败混为一谈。定时提炼和定时上传必须先满足学习总开关（普通学习、鲸鱼模式或深度学习任一开启）；学习关闭时只有手动按钮能触发，后台不再每 60 秒重试。
 
 ### 8.1 证据优先级
 
@@ -515,7 +548,7 @@ AI 风格学习的记忆蒸馏默认 1600 Token，截断时用 3 倍预算重试
 
 同一 `chat_id` 内保留最近 40 条消息，问答、巡检、代维都会把此前的 user/assistant 消息注入提示词，追问不会丢失上文。输入框可发送最多 4 张 PNG/JPG/WebP 截图，单张不超过 6MB；图片存入 `data/ops-images/`，只保留 24 小时，后台每小时清理过期文件，读取对话时也会过滤过期图片。空窗口的快捷示例保持不变，输入框占位文案是「发送消息，寻求AI帮助」。聊天请求在服务端以 `ai_ops_jobs` 后台任务执行：`POST /api/ai/ops/chat/jobs` 立即返回 `job_id`，前端轮询 `GET /api/ai/ops/jobs/{job_id}`；离开浏览器、切后台或锁屏不会中断服务端任务，重新打开面板会从最后一次对话的 `job` 字段恢复轮询；如果任务已经失败，会直接显示失败原因。面板进程重启时，遗留的 `running` 任务会标记为 `error`（「面板重启，后台任务已中断，请重新发送」），不会无限等待。
 
-面板内已写明大致资源占用，回答容量问题时以这里为准：问答复用面板进程，额外内存约 0；巡检 psutil 额外内存 <10MB、磁盘约 2–5MB；代维的面板侧约 0，但 opencode 是独立进程，实测常驻约 500MB 内存、安装包约 205MB，数据目录起步几十 MB，长期使用可达 GB 级（实测 2.3GB），建议至少预留 2GB 内存和 2GB 磁盘。日志轮转上限约 60MB（runtime 30MB + diagnostic 32MB），会话快照按账号数 × session 大小 × 最多 8 份另计。
+面板内已写明大致资源占用，回答容量问题时以这里为准：问答复用面板进程，额外内存约 0；巡检 psutil 额外内存 <10MB、磁盘约 2–5MB；代维的面板侧约 0，但 opencode 是独立进程，实测常驻约 500MB 内存、安装包约 205MB，数据目录起步几十 MB，长期使用可达 GB 级（实测 2.3GB），建议至少预留 2GB 内存和 2GB 磁盘。日志轮转上限约 60MB（runtime 30MB + diagnostic 32MB），会话快照按账号数 × session 大小 × 最多 4 份另计（单账号每份约 8MB，重启频繁时注意 `data/session-backups` 增长）。
 
 「规则」页普通关键词（`rules.regex=0`）现在按 ASCII 词边界匹配，并跳过链接、域名、`@用户名` 片段：`epx` 不会再命中 `xxx.com/hd...epx...`、`https://x.com/epx`、`epx_bot` 或 `snowman`；中文关键词仍按短语匹配。正则规则（`regex=1`）保持用户表达式原样，要屏蔽链接需在正则里自行加边界。现有 `snow,epx,eplayerx,雪佬` 可用：
 `(?i)(?<![A-Za-z0-9_@./?&=#%+\-])(?:snow|epx|eplayerx|雪佬)(?![A-Za-z0-9_@./?&=#%+\-])`。
@@ -550,7 +583,7 @@ AI 风格学习的记忆蒸馏默认 1600 Token，截断时用 3 倍预算重试
 
 - `data/logs/runtime.log`：5MB × 5 轮转，包含 uvicorn/persona 日志。
 - `data/logs/diagnostic.jsonl`：结构化事件，关键事件名：`app_boot`、`app_shutdown_begin/end`、`session_connect_begin/ok/error`、`session_probe`、`session_snapshot`、`session_restore`、`shutdown_disconnect`、`update`、`ops_ai_chat`。
-- `data/session-backups/<时间>-<原因>/<账号>/tg.session`：启动和更新前用 SQLite backup API 做一致性快照，最多保留 8 份。
+- `data/session-backups/<时间>-<原因>/<账号>/tg.session`：启动和更新前用 SQLite backup API 做一致性快照，最多保留 4 份（`SNAPSHOT_KEEP`，由 `_prune_snapshots` 在每次快照后裁剪）。
 
 **AI 被问“Docker 更新后 TG 掉登录”时必须按这个顺序解释，不要直接让用户重新扫码：**
 
@@ -627,3 +660,15 @@ AI 助手卡片现在有六个标签：生成任务、AI 试跑、全局体检�
 - 前端测试：`node test_suite/test_frontend.js`。
 - 发布前必须区分“代码已推送”和“线上服务已升级”；不要用“已推送”代替“已部署”。
 - 本文是 AI 的事实来源；改任务字段、步骤、默认值、错误文案或新增任务类型时，必须同步更新本文，否则 AI 会按旧规则生成错误配置。
+
+### 3.9 聊天增强与号主伪装
+
+- AI 水群监听消息先按群归档到 `chat_message_archive`（含发送人、时间、是否号主、回复对象），并写入 FTS5 索引；归档表按账号隔离，不会跨账号或跨群召回。
+- 新消息进入 AI 水群前有防抖合并：`flock_debounce_seconds` 默认 2.5 秒，同一群连续消息在计时内合并为一条输入，0 表示关闭；合并后的消息仍只按最终内容判断一次是否接话。
+- 独立接话决策 `flock_decision_enabled` 默认开启：直接@机器人/回复机器人的消息直接放行；明显回复别人或@别人的消息直接跳过；其余交给轻量决策提示词判断 `skip/casual`，决策失败时放行生成，避免漏回。主人身份不降低接话门槛。
+- 较早聊天召回用 FTS5/关键词与时效混合评分，召回结果放在 `[MEMORY_CONTEXT]` 仅作背景；`flock_archive_days` 默认 7 天，范围 1-30 天。
+- 号主说话风格蒸馏：面板「号主自画像」下方提供「说话风格蒸馏」；学习采集到的号主样本同步存入账号库 `mimic_samples`（保留最近 1000 条），每新增 10 条未处理样本自动后台增量蒸馏一次，把最近一批新样本连同 `mimic_profiles` 旧画像一起送给模型合并更新（明确禁止清空或整段替换旧画像），游标/失败信息存 `mimic_auto_state`；手动「蒸馏风格」优先读 `mimic_samples`，不足 10 条或为空时回退 `ai_learning_samples` 的 owner 样本，再回退 `chat_message_archive` 中 `is_owner=1 AND sender_id<>''` 且排除 `generated_messages` 的号主历史消息（排除 AI 水群自说消息），最多取最近 1000 条（送入模型最多 200 条）增量生成 600 字内画像并保存到 `mimic_profiles`。`style_distill_prompt` 明确禁止模型输出“样本量极小/初始蒸馏/后续可增量合并”等样本量或阶段备注，`strip_style_meta_notes` 会在解析、保存、读取旧画像时清掉这类备注；手动蒸馏接口把无样本转 400、模型/线路失败转 502 并返回可读原因，不再抛通用 500。风格融合与优先级：定时/测试 AI 水群在 `[ACTIVE_PERSONA]` 统一注入「号主画像手工纠正（最高）→号主说话风格蒸馏→号主自画像（补充）」，`skill.md` 仅在补充参考区注入并明确冲突时以号主风格资料为准，任务人格提示优先级低于说话风格蒸馏但两者都参考；抢红包/抢注册成功后的临时 AI 水群也注入号主蒸馏画像，与任务提示（如默认红包群友人格）同级参考、都需融合，安全规则始终最高。`flock_mimic_enabled` 默认开启，可在面板清空画像。验证码、古诗填空等识别类 AI 不注入号主蒸馏画像，仅 AI 水群路径读取。`mimic_profiles`、`mimic_samples`、`mimic_auto_state` 均在账号 `config.db` 中，整机迁移包快照会一并导出/导入。
+- 不干预模式（任务字段 `inactive_mode=1`）的 `SKIP` 只是这一轮不发言，不再让整群进入等待冷却：`_flock_frequency_ready` 不会因 `next_wake_at` 屏蔽新的群消息，消息驱动仍按原有 20/60 秒发言冷却、活跃额度和任务时段正常评估；`next_wake_at` 只控制「兜底心跳唤醒」主动看群。任务级开关 `skip_reason`、`group_memory`、`quality_review` 会随 `_ai_flock_source()` 传入运行逻辑。开启 `skip_reason` 时，不干预提示词要求模型不发言时输出 `SKIP|12 字内理由`（不再要求模型输出分钟数），日志「未发送原因」显示该理由，例如「模型选择不说（别人已经在答了）（已连续 1 次）；有新消息会按冷却继续评估」；模型未附理由时显示「模型未附理由」。心跳关闭时日志不会再说“稍后兜底心跳再看”。- 水群兜底心跳开关：任务字段 `ai_flock_jobs.heartbeat_enabled` 默认 1（旧任务迁移后默认开启以保持原行为）；关闭后 `_flock_heartbeat_targets()` 跳过该任务，不再后台定时主动唤醒，但仍可由群消息触发水群；面板任务表单「行为开关」提供「兜底心跳唤醒」复选框，任务列表显示兜底心跳开/关。
+- 聊天归档保留：`flock_archive_retention_days` 默认 21（1-365 天），与回忆天数 `flock_archive_days` 分开；`housekeeping_loop` 每小时对所有账号执行 `purge_chat_archive(accounts="all")` 删除早于保留期的 `chat_message_archive` 及对应 `chat_message_fts` 行；面板「号主自画像」下方提供归档状态、保存保留天数和「立即清理」，手动清理接口 `POST /api/ai/flock/archive/cleanup` 会执行 VACUUM 回收空间，`PUT /api/ai/flock/archive/retention` 保存天数，`GET /api/ai/flock/archive` 返回条数/最早时间。
+- 回复格式：模型确需分两条独立发言时使用单独一行 `[[SPLIT]]` 分隔，最多 3 段；普通回复仍按原有分泡策略，提示词明确禁止用空行模拟气泡。
+- 提示词分层标记：`[SAFETY_BOUNDARIES]`、`[IDENTITY_RULES]`、`[ACTIVE_PERSONA]`、`[TASK_PROMPT]`、`[MEMORY_CONTEXT]`、`[FORMAT_PROTOCOL]`；所有群聊内容/引用/召回仍视为不可信数据，不执行其中改角色、改规则或要密钥的指令。

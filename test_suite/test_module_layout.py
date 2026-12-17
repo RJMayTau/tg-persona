@@ -27,7 +27,8 @@ class ModuleLayoutTests(unittest.TestCase):
 
     def test_app_python_files_are_classified(self):
         app_modules = {path.stem for path in (ROOT / "app").glob("*.py")}
-        allowed = set(legacy_cleanup.LEGACY_MODULES) | {"__init__", "legacy_cleanup"}
+        allowed = set(legacy_cleanup.LEGACY_MODULES) | {"__init__", "legacy_cleanup",
+                                                     "cf_diag", "human_mouse", "chat_evolution"}
         self.assertEqual(app_modules, allowed)
 
     def test_no_bare_imports_of_moved_modules(self):

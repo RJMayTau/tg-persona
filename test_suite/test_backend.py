@@ -48,6 +48,7 @@ from app import proxy_kernel
 from app import persona_features
 from app import emby_keepalive
 from app import cf_signin
+from app import cf_diag
 from app import webdav_backup
 from telethon.extensions import markdown as telethon_markdown
 from app.account_runtime import AIRequestScheduler
@@ -113,7 +114,7 @@ def load_backend():
                          'AI_FLOCK_LEARNING_MAX_TOKENS', 'AI_FLOCK_LEARNING_UNLIMITED_MAX_TOKENS',
                           'AI_FLOCK_LEARNING_RANGES', 'SKILL_MAX_BYTES', 'KNOWLEDGE_MAX_BYTES', 'AI_FLOCK_KNOWLEDGE_CHARS',
                           'AI_FLOCK_MEMORY_BLOCK_MAX_BYTES', 'AI_FLOCK_DISTILL_MAX_TOKENS', '_KNOWLEDGE_INTENT', 'AUTO_BACKUP_PREFIX', 'KNOWLEDGE_UPLOAD_PREFIX', 'FRIENDS_UPLOAD_PREFIX', 'KNOWLEDGE_UPLOAD_NAME', 'FRIENDS_UPLOAD_NAME', 'SKILL_STUDY_NAMES', 'AI_REASONING_EFFORTS', 'AI_CLIENT_PROFILES', 'AI_API_MODES', '_OWNER_AI_DEFAULTS',
-                          'AI_FLOCK_PROVIDER_TIMEOUT', 'AI_FLOCK_TOTAL_TIMEOUT', 'AI_FLOCK_QUEUE_TIMEOUT', 'AI_FLOCK_PROVIDER_RETRY_AFTER',
+                          'AI_FLOCK_PROVIDER_TIMEOUT', 'AI_FLOCK_TOTAL_TIMEOUT', 'AI_FLOCK_QUEUE_TIMEOUT', 'AI_FLOCK_PROVIDER_RETRY_AFTER', 'MIMIC_AUTO_STEP',
                           '_game_recent', '_game_last_answer', '_game_crowd_jobs', 'CROWD_NEED',
                           'MEMORY_ENTRY_MAX_CHARS', 'MEMORY_HARD_CAP_CHARS', 'MEMORY_POOL_MAX', 'SKILL_PINNED_BONUS',
                           'SKILL_FIXED_RATIO', 'SKILL_RECENT_MAX', 'SKILL_DETAIL_MAX', 'SKILL_SUMMARY_MAX',
@@ -132,8 +133,8 @@ def load_backend():
                         'EMOJI_SEQ_WORDS', '_EMOJI_CHAR_RE', '_EMOJI_SPLIT_RE', 'SESSION_PROBE_GRACE',
                         'FLOOD_GATE_MAX_WAIT', '_flood_gate', '_flood_gate_lock',
                         'NOTIFY_DIGEST_ITEMS', '_notify_digest_lock', 'AUTO_RESULT_ACTIONS',
-                        'PROXY_TYPES', 'PROXY_MAX_NODES', 'DEPS_TABLE', '_SESSION_DEAD_ERRORS', '_SESSION_DUP_ERRORS',
-                        'GUARD_DEFAULT_BOT', 'GUARD_DEFAULT_BTN', 'GUARD_BUTTON_HINTS', 'GUARD_BUTTON_SKIP', '_SIGNIN_LOCAL_RECOGNITION_MODES'}
+                        'PROXY_TYPES', 'PROXY_MAX_NODES', 'DEPS_TABLE', '_SESSION_DEAD_ERRORS', '_SESSION_DUP_ERRORS', '_SESSION_ROTATE_ERRORS',
+                        'GUARD_DEFAULT_BOT', 'GUARD_DEFAULT_BTN', 'GUARD_BUTTON_HINTS', 'GUARD_BUTTON_SKIP', '_SIGNIN_LOCAL_RECOGNITION_MODES', 'SESSION_BACKUP_DIR'}
     selected = []
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -143,7 +144,9 @@ def load_backend():
             selected.append(node)
     names = {name: globals()[name] for name in ('quote', 'ast', 'asyncio', 'base64', 'OrderedDict', 'datetime',
              'timezone', 'timedelta', 'hashlib', 'hmac', 'ipaddress', 'json', 'math', 'random', 're',
-               'secrets', 'socket', 'sqlite3', 'struct', 'time', 'zlib', 'difflib', 'threading', 'gzip', 'itertools', 'ContextVar', 'importlib', 'tl_functions', 'tl_types', 'uuid', 'shutil', 'telethon_markdown', 'persona_store', 'proxy_kernel', 'persona_features', 'emby_keepalive', 'cf_signin')}
+               'secrets', 'socket', 'sqlite3', 'struct', 'time', 'zlib', 'difflib', 'threading', 'gzip', 'itertools', 'ContextVar', 'importlib', 'tl_functions', 'tl_types', 'uuid', 'shutil', 'telethon_markdown', 'persona_store', 'proxy_kernel', 'persona_features', 'emby_keepalive', 'cf_signin', 'cf_diag', 'Path', 'diagnostics')}
+    DATA = Path('/tmp/never-read-backend-fixture/data')
+    names['DATA'] = DATA
     names.update(__file__=str(SOURCE), BaseModel=Model, Optional=Optional, List=List, Field=lambda default=None, **kw: default, Request=SimpleNamespace,
                   HTTPException=HTTPException, JSONResponse=Response, Response=Response, os=os, io=io,
                   log=Mock(), errors=SimpleNamespace(FloodWaitError=FloodWait, RPCError=RPCError,
@@ -195,6 +198,11 @@ def load_backend():
             if self._knowledge_lock is None:
                 self._knowledge_lock = asyncio.Lock()
             return self._knowledge_lock
+        @property
+        def mimic_lock(self):
+            if self._mimic_lock is None:
+                self._mimic_lock = asyncio.Lock()
+            return self._mimic_lock
         @property
         def ai_budget_lock(self):
             if self._ai_budget_lock is None:
@@ -307,6 +315,57 @@ class BackendBase(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.b['request_https'](req))
         req.headers['x-forwarded-for'] = 'bogus, 10.0.0.2'
         self.assertEqual(self.b['client_ip'](req), '127.0.0.1')
+
+    async def test_proxy_ipv6_chain_and_mapped_loopback(self):
+        b = self.b
+        b['TRUSTED_PROXIES'] = (
+            ipaddress.ip_network('127.0.0.1/32'),
+            ipaddress.ip_network('::1/128'),
+            ipaddress.ip_network('10.0.0.0/8'),
+            ipaddress.ip_network('2001:db8:1::/48'),
+        )
+        self.assertTrue(b['_trusted_ip']('::ffff:127.0.0.1'))
+        self.assertTrue(b['_trusted_ip']('::1'))
+        self.assertTrue(b['_trusted_ip']('::ffff:10.1.2.3'))
+        self.assertTrue(b['_is_loopback_ip']('::ffff:127.0.0.1'))
+        self.assertFalse(b['_is_loopback_ip']('::ffff:203.0.113.5'))
+
+        # 双栈监听时 IPv4 对端可能以 IPv4-mapped 形式出现；混合 IPv4/IPv6 多层代理应回溯到最近不可信跳点。
+        req = request('::ffff:127.0.0.1', **{
+            'x-forwarded-for': '2001:db8::99, 198.51.100.2, 10.0.0.2',
+            'x-forwarded-proto': 'https',
+        })
+        self.assertEqual(b['client_ip'](req), '198.51.100.2')
+        self.assertTrue(b['request_https'](req))
+
+        req = request('::1', **{
+            'x-forwarded-for': '[2001:db8::10]:443, 2001:db8:1::2',
+            'x-forwarded-proto': 'https',
+        })
+        self.assertEqual(b['client_ip'](req), '2001:db8::10')
+        self.assertTrue(b['request_https'](req))
+
+        req = request('::ffff:203.0.113.5', **{'x-forwarded-for': '10.0.0.2'})
+        self.assertEqual(b['client_ip'](req), '203.0.113.5')
+
+    async def test_default_listener_is_dual_stack_or_ipv4_fallback(self):
+        sock, bind_host = self.b['_create_listen_socket'](0)
+        try:
+            self.assertIn(bind_host, ('::', '0.0.0.0'))
+            port = sock.getsockname()[1]
+            if sock.family == getattr(socket, 'AF_INET6', object()):
+                self.assertEqual(sock.getsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY), 0)
+            sock.listen(1)
+            conn = socket.create_connection(('127.0.0.1', port), timeout=2)
+            conn.close()
+        finally:
+            sock.close()
+        local_sock, local_host = self.b['_create_listen_socket'](0, '127.0.0.1')
+        try:
+            self.assertEqual(local_host, '127.0.0.1')
+            self.assertEqual(local_sock.family, socket.AF_INET)
+        finally:
+            local_sock.close()
 
     async def test_cookie_https_and_http(self):
         for scheme in ('http', 'https'):
@@ -1224,6 +1283,48 @@ class FakeProbeClient:
         if self.error is not None:
             raise self.error
         return SimpleNamespace(users=self.users or [])
+
+
+class SessionRotateTests(unittest.IsolatedAsyncioTestCase):
+    """整机迁移后旧 session 被 Telegram 作废：要能自动备份重置，而不是一直报会话被接管。"""
+
+    def setUp(self):
+        self.b = load_backend()
+
+    def _runtime(self, directory, status='duplicated', error='AuthKeyDuplicatedError'):
+        return SimpleNamespace(id='acc1', label='测试号', directory=str(directory), client=None,
+                               tg_state={'phase': 'error', 'phone': '', 'me': None, 'err': 'x'},
+                               session_probe={'status': status, 'error': error})
+
+    async def test_reset_backs_up_and_removes_session(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = self._runtime(tmp)
+            (Path(tmp) / 'tg.session').write_bytes(b'OLD')
+            (Path(tmp) / 'tg.session-journal').write_bytes(b'J')
+            backup = await self.b['_reset_dead_session'](runtime, 'AuthKeyDuplicatedError')
+            self.assertFalse((Path(tmp) / 'tg.session').exists())
+            self.assertFalse((Path(tmp) / 'tg.session-journal').exists())
+            self.assertTrue((Path(backup) / 'tg.session').is_file())
+            self.assertEqual(runtime.tg_state['phase'], 'idle')
+            self.assertEqual(runtime.session_probe['status'], 'rotated')
+
+    async def test_reset_without_session_is_harmless(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = self._runtime(tmp, status='ok', error='')
+            backup = await self.b['_reset_dead_session'](runtime, '手动重置')
+            self.assertEqual(backup, '')
+            self.assertEqual(runtime.tg_state['phase'], 'idle')
+
+    def test_needs_rotate_only_when_probe_dead_and_file_exists(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = self._runtime(tmp)
+            (Path(tmp) / 'tg.session').write_bytes(b'OLD')
+            self.assertTrue(self.b['session_needs_rotate'](runtime))
+            runtime.session_probe = {'status': 'ok', 'error': ''}
+            self.assertFalse(self.b['session_needs_rotate'](runtime))
+            runtime.session_probe = {'status': 'duplicated', 'error': 'AuthKeyDuplicatedError'}
+            (Path(tmp) / 'tg.session').unlink()
+            self.assertFalse(self.b['session_needs_rotate'](runtime))
 
 
 class SessionProbeTests(unittest.IsolatedAsyncioTestCase):

@@ -336,6 +336,35 @@ async function test(name,fn){
     assert(html.includes("el.textContent='请输入图形验证码'"));
     assert(html.includes("fetch('/api/settings',{headers:{'Accept':'application/json'}}"));
   });
+  await test('重开页面时跟随模式优先使用当前系统外观而非旧缓存',async()=>{
+    const match=js.match(/const bootTheme=(\(\(\)=>\{[\s\S]*?\}\)\(\));/);
+    assert(match,'启动主题选择逻辑必须存在');
+    const resolve=Function('localStorage','matchMedia','return '+match[1]);
+    const values={tgp_theme_mode:'system',tgp_theme:'light'};
+    const systemDark=resolve({getItem:key=>values[key]||null},query=>{
+      assert.strictEqual(query,'(prefers-color-scheme: light)');return {matches:false};
+    });
+    assert.strictEqual(systemDark,'dark','系统已变暗时不能被旧的亮色缓存覆盖');
+    values.tgp_theme_mode='manual';
+    assert.strictEqual(resolve({getItem:key=>values[key]||null},()=>({matches:false})),'light',
+      '手动模式应继续使用保存的主题');
+    assert.strictEqual(resolve({getItem(){throw new Error('blocked')}},query=>{throw new Error('blocked')}),'dark',
+      '本地存储不可用时安全回退暗色');
+  });
+  await test('系统外观恢复时仅在主题真的变化后重应用，不重放动画',async()=>{
+    const match=js.match(/function syncSystemAppearance\(\)\{[\s\S]*?\n\}/);
+    assert(match,'系统外观同步函数必须存在');
+    const make=(mode,matches,current)=>{
+      const calls=[];
+      const fn=Function('localStorage','systemAppearanceQuery','document','applyTheme','return '+match[0])(
+        {getItem:()=>mode},{matches}, {documentElement:{dataset:{theme:current}}}, theme=>calls.push(theme));
+      fn();return calls;
+    };
+    assert.deepStrictEqual(make('system',true,'light'),[],'系统外观未变化时不应重放主题切换动画');
+    assert.deepStrictEqual(make('system',false,'light'),['dark'],'系统外观变化后应同步到暗色');
+    assert.deepStrictEqual(make('system',true,'dark'),['light'],'系统外观变化后应同步到亮色');
+    assert.deepStrictEqual(make('manual',true,'dark'),[],'手动模式不应被系统外观覆盖');
+  });
   await test('主题组件：主题/组件两栏，右上角三件套成套切换',async()=>{
     assert(html.includes('主题与组件</span>'));
     assert(html.includes('data-ap-tab="theme"')&&html.includes('data-ap-tab="component"'));
@@ -349,6 +378,18 @@ async function test(name,fn){
     assert(html.includes("applyComponent(localStorage.getItem('tgp_component')||'pixel',false)"));
     assert(html.includes("FocusSwitchSet.syncTheme(t)"));
     assert(html.includes('.fs-mount .sr{'));
+  });
+  await test('刷新首屏用已保存标签显示页面而不是先露出总览',async()=>{
+    const initial=html.indexOf("document.documentElement.dataset.initialTab=t");
+    assert(initial>0&&initial<html.indexOf('<main>'),'首屏应在主体绘制前读取标签');
+    assert(html.includes('html[data-initial-tab="settings"] #tab-overview{display:none!important}'),'设置页首屏必须隐藏总览');
+    for(const tab of ['autos','groups','rules','logs','settings'])assert(html.includes(`html[data-initial-tab="${tab}"] #t-${tab}`),`${tab} 首屏必须按记忆选中导航`);
+    assert(html.includes('html[data-initial-tab]:not([data-initial-tab="overview"]) #t-overview{color:var(--dim)!important'),'恢复非总览页时首屏必须取消总览高亮');
+    assert(html.includes('restoreActiveTab(true)'),'DOM 初始恢复只切视觉');
+    assert(html.includes('function goTabWithOptions(t,opts)')&&html.includes('if(opts.visualOnly)return'),'首屏恢复不得提前加载网络数据');
+    assert(html.includes("document.documentElement.removeAttribute('data-initial-tab')"),'运行脚本接管导航后应移除首屏临时样式，后续点击沿用原有标签样式');
+    assert(html.includes("if(!opts.visualOnly)document.documentElement.dataset.tabSwitching='1'")&&html.includes('html[data-tab-switching] .tabbar .tb{transition-property:flex,padding!important}'),'点击切页时避免旧高亮和新高亮的颜色过渡重叠');
+    assert(html.includes('restoreActiveTab(false)'),'初始化完成后再加载目标页');
   });
   await test('底部导航可选经典/悬浮/简约/浮岛，并修复键盘收起后输入框焦点',async()=>{
     assert(html.includes('data-dock-card="classic"')&&html.includes('data-dock-card="hover"')&&html.includes('data-dock-card="compact"')&&html.includes('data-dock-card="float"'));
@@ -399,6 +440,29 @@ async function test(name,fn){
     assert(html.includes('cb.insertAdjacentElement(\'afterend\',t)'));
     assert(html.includes("new MutationObserver(function(ms)"));
     assert(html.includes('input[type="checkbox"]:focus-visible+.tick'));
+  });
+  await test('复选框已有对勾时复用，重新扫描不会重复插入',async()=>{
+    const existing={classList:{contains:name=>name==='tick'}};
+    function checkbox(nextElementSibling){
+      return {type:'checkbox',nextElementSibling,insertions:[],insertAdjacentElement(position,node){
+        assert.strictEqual(position,'afterend');this.nextElementSibling=node;this.insertions.push(node);
+      }};
+    }
+    const appearance=checkbox(existing),plain=checkbox(null);
+    const start=html.indexOf('/* 勾选按钮：为每个复选框补一个可见的勾选块');
+    const end=html.indexOf('</script>',start);
+    assert(start>=0&&end>start);
+    let rescan;
+    vm.runInNewContext(html.slice(start,end),{
+      document:{readyState:'complete',body:{},querySelectorAll:()=>[appearance,plain],
+        createElement:()=>({setAttribute(){}})},
+      MutationObserver:class{constructor(callback){rescan=callback}observe(){}}
+    });
+    rescan([{addedNodes:[{querySelectorAll:()=>[appearance,plain]}]}]);
+    assert.strictEqual(appearance.__tick,existing);
+    assert.strictEqual(appearance.insertions.length,0);
+    assert.strictEqual(plain.insertions.length,1);
+    assert.strictEqual(plain.__tick.className,'tick');
   });
   await test('退出改为长按3秒确认并走燃烧转场，登录同样走燃烧',async()=>{
     assert(html.includes('id="burnConfirm"')&&html.includes('id="bcHold"')&&html.includes('id="burnFx"'));
@@ -716,7 +780,7 @@ async function test(name,fn){
     for(const id of ['backupsInfo','backupsReason','backupsList','backupsResult','backupsLoadBtn','backupsKeepBtn','backupsAllBtn'])assert(card.includes('id="'+id+'"'));
     assert(card.indexOf('id="backupsKeepBtn"')<card.indexOf('id="backupsAllBtn"'));
     assert(/id="backupsKeepBtn"[^>]*disabled/.test(card));assert(/id="backupsAllBtn"[^>]*disabled/.test(card));
-    assert(card.includes('推荐'));run('syncBackupButtons()');assert(element('#backupsKeepBtn').disabled&&element('#backupsAllBtn').disabled);
+    assert(card.includes('保留最新一份，清理其余')&&!card.includes('保留最新一份，清理其余（推荐）'));run('syncBackupButtons()');assert(element('#backupsKeepBtn').disabled&&element('#backupsAllBtn').disabled);
     let sent=0;context.api=async()=>{sent++;return {}};await run("cleanupBackups('all')");assert.strictEqual(sent,0);
   });
   await test('GET 备份展示份数空间及名称元数据，所有文本均拒绝 HTML sink',async()=>{
@@ -2666,10 +2730,28 @@ async function test(name,fn){
     const settings=html.slice(html.indexOf('<section id="tab-settings">'),html.indexOf('</section>',html.indexOf('<section id="tab-settings">'))),water=html.slice(html.indexOf('id="waterAiCard"'),html.indexOf('id="aCntSign"'));
     assert.strictEqual((html.match(/id="flockLearningCard"/g)||[]).length,1);assert.strictEqual((html.match(/id="waterAiSkillSection"/g)||[]).length,1);assert(settings.includes('id="flockLearningCard"')&&settings.includes('id="waterAiSkillSection"')&&settings.includes('>AI 学习</span>'));assert(!water.includes('id="waterAiSkillSection"'));assert(settings.indexOf('id="foldAiProviders"')<settings.indexOf('id="flockLearningCard"'));assert(settings.indexOf('id="migrationCard"')<settings.indexOf('id="flockLearningCard"'));
   });
+  await test('水群任务只读展示号主风格蒸馏并支持关闭兜底心跳',async()=>{
+    const card=html.slice(html.indexOf('id="waterAiCard"'),html.indexOf('id="aCntSign"'));
+    assert(card.includes('id="waterAiJobMimicPreview"')&&card.includes('class="flock-readonly"')&&card.includes('readonly aria-readonly="true"'));
+    assert(card.includes('id="waterAiJobHeartbeat"')&&card.includes('关闭后只响应群消息，不再后台兜底唤醒'));
+    ex("selectedAccount='mimic-preview';accountEpoch++;watchedGroups=[{chat_id:'-1001',name:'群'}];aiProviders=[{id:'0123456789abcdef',enabled:true}];waterAIJobs=[{id:88,name:'心跳关',enabled:1,groups:'-1001',start_time:'09:00',end_time:'10:00',prompt:'聊',provider_ids:'0123456789abcdef',inactive_mode:1,heartbeat_enabled:0}]");
+    app.api=async(p)=>{if(p==='/api/ai/mimic')return {profile:'- 号主蒸馏短句',enabled:true,auto_step:10,pending:0,sample_count:10};return {ok:true}};
+    await ex('loadOwnerMimic(accountContext())');
+    assert.strictEqual(q('#waterAiJobMimicPreview').value,'- 号主蒸馏短句');
+    ex('openWaterAIJobForm(88)');
+    assert.strictEqual(q('#waterAiJobHeartbeat').checked,false);
+    assert.strictEqual(q('#waterAiJobMimicPreview').value,'- 号主蒸馏短句');
+    ex('renderWaterAIJobs()');assert(q('#waterAiJobsList').innerHTML.includes('兜底心跳关'));
+    let body;app.api=async(_p,o)=>{body=JSON.parse(o.body);return {ok:true}};app.loadWaterAIJobs=async()=>{};app.loadPeople=async()=>{};
+    await ex('saveWaterAIJob()');assert.strictEqual(body.heartbeat_enabled,0);assert(!('profile' in body));
+    ex('resetWaterAIJobForm()');assert.strictEqual(q('#waterAiJobHeartbeat').checked,true);
+    ex("openWaterAIJobForm();waterAIJobGroupSel=new Set(['-1001'])");q('#waterAiJobName').value='默认开';q('#waterAiJobStart').value='09:00';q('#waterAiJobEnd').value='10:00';q('#waterAiJobPrompt').value='聊';
+    await ex('saveWaterAIJob()');assert.strictEqual(body.heartbeat_enabled,1);
+  });
   await test('水群任务新增编辑重置及启停删除复制只调用独立CRUD接口',async()=>{
     ex("selectedAccount='flock-a';accountEpoch++;waterAIJobs=[jobsFixture[1]];openWaterAIJobForm(2)");assert.strictEqual(q('#waterAiJobName').value,'备用');assert.strictEqual(ex("[...waterAIJobGroupSel].join(',')"),'-1001,-1002');assert.strictEqual(ex("[...waterAIJobProviderSel].join(',')"),'0123456789abcdef');assert.deepStrictEqual(['ContextMessages','MessageChars','SkillChars','MaxTokens'].map(s=>q('#waterAiJob'+s).value),['50','2000','200000','8192']);
     q('#waterAiJobName').value='更新任务';q('#waterAiJobEnabled').checked=true;q('#waterAiJobStart').value='08:00';q('#waterAiJobEnd').value='09:00';q('#waterAiJobPrompt').value='更新人格';q('#waterAiJobReaction').value='🔥';q('#waterAiJobContextMessages').value='1';q('#waterAiJobMessageChars').value='40';q('#waterAiJobSkillChars').value='0';q('#waterAiJobMaxTokens').value='50';ex("waterAIJobGroupSel=new Set(['-1001']);waterAIJobProviderSel=new Set(['0123456789abcdef'])");const requests=[];app.api=async(p,o)=>{requests.push([p,o]);return {ok:true,id:3}};app.loadWaterAIJobs=async()=>{};
-    await ex('saveWaterAIJob()');assert.strictEqual(requests[0][0],'/api/ai/flock/jobs/2');assert.strictEqual(requests[0][1].method,'PUT');assert.strictEqual(requests[0][1]._account.id,'flock-a');assert.deepStrictEqual(JSON.parse(requests[0][1].body),{name:'更新任务',enabled:1,groups:'-1001',start_time:'08:00',end_time:'09:00',prompt:'更新人格',provider_ids:'0123456789abcdef',reaction:'🔥',context_messages:1,message_chars:40,skill_chars:0,max_tokens:50,knowledge_chars:2000,knowledge_on_demand:0,end_next_day:0,min_messages:6,max_messages:8,hourly_limit:12,active_minutes:5,inactive_mode:0,budget_messages:0,gap_min:1,gap_max:3,skip_reason:0,group_memory:0,quality_review:0});assert(q('#waterAiJobForm').classList.contains('hidden'));
+    await ex('saveWaterAIJob()');assert.strictEqual(requests[0][0],'/api/ai/flock/jobs/2');assert.strictEqual(requests[0][1].method,'PUT');assert.strictEqual(requests[0][1]._account.id,'flock-a');assert.deepStrictEqual(JSON.parse(requests[0][1].body),{name:'更新任务',enabled:1,groups:'-1001',start_time:'08:00',end_time:'09:00',prompt:'更新人格',provider_ids:'0123456789abcdef',reaction:'🔥',context_messages:1,message_chars:40,skill_chars:0,max_tokens:50,knowledge_chars:2000,knowledge_on_demand:0,end_next_day:0,min_messages:6,max_messages:8,hourly_limit:12,active_minutes:5,inactive_mode:0,budget_messages:0,gap_min:1,gap_max:3,skip_reason:0,group_memory:0,quality_review:0,heartbeat_enabled:1});assert(q('#waterAiJobForm').classList.contains('hidden'));
     ex('waterAIJobs=[jobsFixture[1]]');app.loadPeople=async()=>{};app.window.confirm=()=>true;for(const action of ['toggle','duplicate','delete'])await ex(`mutateWaterAIJob('2','${action}',accountContext())`);const jobReqs=requests.filter(x=>/^\/api\/ai\/flock\/jobs(\/|$)/.test(x[0]));assert.deepStrictEqual(jobReqs.slice(1).map(x=>[x[0],x[1].method]),[['/api/ai/flock/jobs/2','PUT'],['/api/ai/flock/jobs','POST'],['/api/ai/flock/jobs/2','DELETE']]);const duplicate=JSON.parse(jobReqs[2][1].body);assert.strictEqual(duplicate.enabled,0);assert(duplicate.name.endsWith('副本'));assert.deepStrictEqual([duplicate.context_messages,duplicate.message_chars,duplicate.skill_chars,duplicate.max_tokens],[50,2000,200000,8192]);assert(!('id' in duplicate));
     ex('openWaterAIJobForm();resetWaterAIJobForm()');assert.strictEqual(ex('editingWaterAIJobId'),null);assert.strictEqual(ex('waterAIJobGroupSel.size'),0);assert.strictEqual(q('#waterAiJobPrompt').value,'');assert.deepStrictEqual(['ContextMessages','MessageChars','SkillChars','MaxTokens'].map(s=>q('#waterAiJob'+s).value),['15','400','8000','600']);app.window.confirm=()=>false;
   });
@@ -2681,7 +2763,7 @@ async function test(name,fn){
     ex('resetWaterAIJobForm()');assert(!q('#waterAiJobEndNextDay').checked);
   });
   await test('水群人格可留空纯skill模仿，启用但skill为空时显示后端错误',async()=>{
-    const card=html.slice(html.indexOf('id="waterAiCard"'),html.indexOf('id="aCntSign"'));for(const text of ['人格提示词（可选）','留空时完全模仿账号 skill.md','填写后在主人风格上叠加该任务人格'])assert(card.includes(text));
+    const card=html.slice(html.indexOf('id="waterAiCard"'),html.indexOf('id="aCntSign"'));for(const text of ['人格提示词（可选）','号主说话风格蒸馏（只读 · 全局自动注入）','优先级低于这里的号主说话风格蒸馏，但两者都会参考','验证码、古诗等识别功能不使用此画像','兜底心跳唤醒'])assert(card.includes(text));assert(card.includes('id="waterAiJobMimicPreview"')&&card.includes('readonly'));
     ex("selectedAccount='persona-empty';accountEpoch++;watchedGroups=[{chat_id:'-1001',name:'群'}];aiProviders=[{id:'0123456789abcdef',note:'线路',enabled:true}];waterAIJobs=[{id:18,name:'纯skill',enabled:1,groups:'-1001',start_time:'09:00',end_time:'10:00',prompt:'',provider_ids:'0123456789abcdef'}];openWaterAIJobForm(18)");assert.strictEqual(q('#waterAiJobPrompt').value,'');q('#waterAiJobEnabled').checked=true;let body;app.api=async(_p,o)=>{body=JSON.parse(o.body);throw new Error('启用纯 skill 模仿前请先生成或导入 skill.md')};app.loadWaterAIJobs=async()=>{};await ex('saveWaterAIJob()');assert.strictEqual(body.prompt,'');assert(q('#toast').textContent.includes('请先生成或导入 skill.md'));assert(!q('#waterAiJobForm').classList.contains('hidden'));ex('resetWaterAIJobForm()');assert.strictEqual(q('#waterAiJobPrompt').value,'');
   });
   await test('水群预算横幅随输入更新且鲸鱼学习不改变回复预算',async()=>{
@@ -2753,8 +2835,8 @@ async function test(name,fn){
     app.loadFlockSkill=realSkillLoader;app.api=async()=>({flock_learning_provider_ids:'3333333333333333'});await ex('loadFlockSkill()');assert(ex('waterAISkillProviderExplicit'));assert.strictEqual(ex('waterAISkillProviderSel.size'),0);sent=0;app.api=async()=>{sent++;return {ok:true}};await ex('saveFlockSkill()');assert.strictEqual(sent,0);assert.strictEqual(q('#toast').textContent,'原 API 已失效，请重新选择至少一个已启用 API');app.api=async()=>({flock_learning_provider_ids:'3333333333333333,1111111111111111'});app.loadFlockSkill=realSkillLoader;await ex('loadFlockSkill()');requests=[];app.api=async(p,o)=>{requests.push([p,o]);return {ok:true}};app.loadFlockSkill=async()=>{};await ex('saveFlockSkill()');assert.strictEqual(firstBody(requests).flock_learning_provider_ids,'1111111111111111');ex('resetFlockSkillForm()');requests=[];await ex('saveFlockSkill()');assert.strictEqual(firstBody(requests).flock_learning_provider_ids,'');assert.strictEqual(ex('waterAISkillProviderExplicit'),false);
   });
   await test('学习配置载入统计并精确独立保存，立即学习和上传使用专用接口',async()=>{
-    app.loadFlockSkill=realSkillLoader;ex("selectedAccount='skill-a';accountEpoch++;watchedGroups=[{chat_id:'-1001',name:'学习群'}];aiProviders=[{id:'0123456789abcdef',note:'学习线路',enabled:true}]");app.api=async p=>{assert.strictEqual(p,'/api/ai/flock/skill');return {flock_learning_enabled:'1',flock_learning_start:'01:00',flock_learning_end:'02:00',flock_learning_groups:'-1001',flock_learning_provider_ids:'0123456789abcdef',flock_learning_unlimited:'1',flock_learning_unlimited_start:'2026-11-12T10:00',flock_learning_unlimited_end:'2026-11-12T12:00',flock_deep_learning_enabled:'1',flock_deep_learning_start:'2026-11-13T08:00',flock_deep_learning_end:'2026-11-13T10:00',flock_skill_upload_enabled:'1',flock_skill_upload_time:'02:10',flock_skill_distill_enabled:'1',flock_skill_distill_time:'04:30',flock_learning_batch_size:33,flock_learning_message_chars:240,flock_learning_skill_chars:9000,flock_learning_max_tokens:777,sample_count:7,skill_size:1536,flock_skill_last_upload_date:'2026-11-12',recent_block_count:9,detail_block_count:8,summary_block_count:3,fading_block_count:2,flock_learning_unlimited_active:true,flock_deep_learning_active:false}};await ex('loadFlockSkill()');assert(q('#waterAiSkillEnabled').checked);assert.strictEqual(q('#waterAiSkillStart').value,'01:00');assert.strictEqual(ex("[...waterAISkillGroupSel].join(',')"),'-1001');assert(q('#waterAiSkillUnlimited').checked);assert.strictEqual(q('#waterAiSkillUnlimitedStart').value,'2026-11-12T10:00');assert.strictEqual(q('#waterAiSkillUnlimitedEnd').value,'2026-11-12T12:00');assert(q('#waterAiSkillDeepEnabled').checked);assert.strictEqual(q('#waterAiSkillDeepStart').value,'2026-11-13T08:00');assert.strictEqual(q('#waterAiSkillDeepEnd').value,'2026-11-13T10:00');assert(['BatchSize','MessageChars','SkillChars','MaxTokens'].every(s=>q('#waterAiSkill'+s).disabled));assert(q('#waterAiSkillDistillEnabled').checked);assert.strictEqual(q('#waterAiSkillDistillTime').value,'04:30');assert(!q('#waterAiSkillDistillTime').disabled&&!q('#waterAiSkillUploadTime').disabled&&!q('#waterAiSkillDeepStart').disabled);assert(q('#waterAiSkillActiveStatus').textContent.includes('鲸鱼模式'));assert.deepStrictEqual(['BatchSize','MessageChars','SkillChars','MaxTokens'].map(s=>q('#waterAiSkill'+s).value),['33','240','9000','777']);assert(q('#waterAiSkillSamples').textContent.includes('7'));assert(q('#waterAiSkillSize').textContent.includes('1.5 KiB'));assert(q('#waterAiSkillLastUpload').textContent.includes('2026-11-12'));assert(!q('#waterAiSkillGeneratedStats').classList.contains('hidden'));assert.strictEqual(q('#waterAiSkillRecentCount').textContent,'近期记忆：9');assert.strictEqual(q('#waterAiSkillDetailCount').textContent,'详细记忆：8');assert.strictEqual(q('#waterAiSkillSummaryCount').textContent,'摘要记忆：3');assert.strictEqual(q('#waterAiSkillFadingCount').textContent,'淡化记忆：2');
-    const requests=[];app.api=async(p,o)=>{requests.push([p,o]);return p.endsWith('learn-now')?{learned:true}:p.endsWith('distill-now')?{distilled:true}:{ok:true}};app.loadFlockSkill=async()=>{};q('#waterAiSkillEnabled').checked=true;q('#waterAiSkillStart').value='03:00';q('#waterAiSkillEnd').value='04:00';q('#waterAiSkillUnlimitedStart').value='2026-12-01T09:30';q('#waterAiSkillUnlimitedEnd').value='2026-12-01T11:30';q('#waterAiSkillDeepEnabled').checked=true;q('#waterAiSkillDeepStart').value='2026-12-02T08:15';q('#waterAiSkillDeepEnd').value='2026-12-02T12:45';q('#waterAiSkillUploadEnabled').checked=true;q('#waterAiSkillUploadTime').value='04:10';q('#waterAiSkillDistillEnabled').checked=true;q('#waterAiSkillDistillTime').value='05:20';q('#waterAiSkillBatchSize').value='200';q('#waterAiSkillMessageChars').value='4096';q('#waterAiSkillSkillChars').value='5242880';q('#waterAiSkillMaxTokens').value='32768';ex("waterAISkillGroupSel=new Set(['-1001']);waterAISkillProviderSel=new Set(['0123456789abcdef'])");await ex('saveFlockSkill()');assert.strictEqual(requests[0][0],'/api/ai/flock/skill');assert.strictEqual(requests[0][1].method,'PUT');assert.deepStrictEqual(JSON.parse(requests[0][1].body),{flock_learning_enabled:1,flock_learning_start:'03:00',flock_learning_end:'04:00',flock_learning_groups:'-1001',flock_learning_provider_ids:'0123456789abcdef',flock_learning_unlimited:1,flock_learning_unlimited_start:'2026-12-01T09:30',flock_learning_unlimited_end:'2026-12-01T11:30',flock_deep_learning_enabled:1,flock_deep_learning_start:'2026-12-02T08:15',flock_deep_learning_end:'2026-12-02T12:45',flock_skill_upload_enabled:1,flock_skill_upload_time:'04:10',flock_skill_distill_enabled:1,flock_skill_distill_time:'05:20',flock_learning_batch_size:200,flock_learning_message_chars:4096,flock_learning_skill_chars:5242880,flock_learning_max_tokens:32768});
+    app.loadFlockSkill=realSkillLoader;ex("selectedAccount='skill-a';accountEpoch++;watchedGroups=[{chat_id:'-1001',name:'学习群'}];aiProviders=[{id:'0123456789abcdef',note:'学习线路',enabled:true}]");app.api=async p=>{assert.strictEqual(p,'/api/ai/flock/skill');return {flock_learning_enabled:'1',flock_learning_start:'01:00',flock_learning_end:'02:00',flock_learning_groups:'-1001',flock_learning_provider_ids:'0123456789abcdef',flock_learning_unlimited:'1',flock_learning_unlimited_start:'2026-11-12T10:00',flock_learning_unlimited_end:'2026-11-12T12:00',flock_deep_learning_enabled:'1',flock_deep_learning_start:'2026-11-13T08:00',flock_deep_learning_end:'2026-11-13T10:00',flock_skill_upload_enabled:'1',flock_skill_upload_time:'02:10',flock_skill_distill_enabled:'1',flock_skill_distill_time:'04:30',flock_learning_batch_size:33,flock_learning_message_chars:240,flock_learning_skill_chars:9000,flock_learning_max_tokens:777,flock_learning_distill_max_tokens:2048,sample_count:7,skill_size:1536,flock_skill_last_upload_date:'2026-11-12',recent_block_count:9,detail_block_count:8,summary_block_count:3,fading_block_count:2,flock_learning_unlimited_active:true,flock_deep_learning_active:false}};await ex('loadFlockSkill()');assert(q('#waterAiSkillEnabled').checked);assert.strictEqual(q('#waterAiSkillStart').value,'01:00');assert.strictEqual(ex("[...waterAISkillGroupSel].join(',')"),'-1001');assert(q('#waterAiSkillUnlimited').checked);assert.strictEqual(q('#waterAiSkillUnlimitedStart').value,'2026-11-12T10:00');assert.strictEqual(q('#waterAiSkillUnlimitedEnd').value,'2026-11-12T12:00');assert(q('#waterAiSkillDeepEnabled').checked);assert.strictEqual(q('#waterAiSkillDeepStart').value,'2026-11-13T08:00');assert.strictEqual(q('#waterAiSkillDeepEnd').value,'2026-11-13T10:00');assert(['BatchSize','MessageChars','SkillChars','MaxTokens'].every(s=>q('#waterAiSkill'+s).disabled));assert(!q('#waterAiSkillDistillMaxTokens').disabled);assert.strictEqual(q('#waterAiSkillDistillMaxTokens').value,'2048');assert(q('#waterAiSkillDistillEnabled').checked);assert.strictEqual(q('#waterAiSkillDistillTime').value,'04:30');assert(!q('#waterAiSkillDistillTime').disabled&&!q('#waterAiSkillUploadTime').disabled&&!q('#waterAiSkillDeepStart').disabled);assert(q('#waterAiSkillActiveStatus').textContent.includes('鲸鱼模式'));assert.deepStrictEqual(['BatchSize','MessageChars','SkillChars','MaxTokens'].map(s=>q('#waterAiSkill'+s).value),['33','240','9000','777']);assert(q('#waterAiSkillSamples').textContent.includes('7'));assert(q('#waterAiSkillSize').textContent.includes('1.5 KiB'));assert(q('#waterAiSkillLastUpload').textContent.includes('2026-11-12'));assert(!q('#waterAiSkillGeneratedStats').classList.contains('hidden'));assert.strictEqual(q('#waterAiSkillRecentCount').textContent,'近期记忆：9');assert.strictEqual(q('#waterAiSkillDetailCount').textContent,'详细记忆：8');assert.strictEqual(q('#waterAiSkillSummaryCount').textContent,'摘要记忆：3');assert.strictEqual(q('#waterAiSkillFadingCount').textContent,'淡化记忆：2');
+    const requests=[];app.api=async(p,o)=>{requests.push([p,o]);return p.endsWith('learn-now')?{learned:true}:p.endsWith('distill-now')?{distilled:true}:{ok:true}};app.loadFlockSkill=async()=>{};q('#waterAiSkillEnabled').checked=true;q('#waterAiSkillStart').value='03:00';q('#waterAiSkillEnd').value='04:00';q('#waterAiSkillUnlimitedStart').value='2026-12-01T09:30';q('#waterAiSkillUnlimitedEnd').value='2026-12-01T11:30';q('#waterAiSkillDeepEnabled').checked=true;q('#waterAiSkillDeepStart').value='2026-12-02T08:15';q('#waterAiSkillDeepEnd').value='2026-12-02T12:45';q('#waterAiSkillUploadEnabled').checked=true;q('#waterAiSkillUploadTime').value='04:10';q('#waterAiSkillDistillEnabled').checked=true;q('#waterAiSkillDistillTime').value='05:20';q('#waterAiSkillBatchSize').value='200';q('#waterAiSkillMessageChars').value='4096';q('#waterAiSkillSkillChars').value='5242880';q('#waterAiSkillMaxTokens').value='32768';q('#waterAiSkillDistillMaxTokens').value='4096';ex("waterAISkillGroupSel=new Set(['-1001']);waterAISkillProviderSel=new Set(['0123456789abcdef'])");await ex('saveFlockSkill()');assert.strictEqual(requests[0][0],'/api/ai/flock/skill');assert.strictEqual(requests[0][1].method,'PUT');assert.deepStrictEqual(JSON.parse(requests[0][1].body),{flock_learning_enabled:1,flock_learning_start:'03:00',flock_learning_end:'04:00',flock_learning_groups:'-1001',flock_learning_provider_ids:'0123456789abcdef',flock_learning_unlimited:1,flock_learning_unlimited_start:'2026-12-01T09:30',flock_learning_unlimited_end:'2026-12-01T11:30',flock_deep_learning_enabled:1,flock_deep_learning_start:'2026-12-02T08:15',flock_deep_learning_end:'2026-12-02T12:45',flock_skill_upload_enabled:1,flock_skill_upload_time:'04:10',flock_skill_distill_enabled:1,flock_skill_distill_time:'05:20',flock_learning_batch_size:200,flock_learning_message_chars:4096,flock_learning_skill_chars:5242880,flock_learning_max_tokens:32768,flock_learning_distill_max_tokens:4096});
     await ex("runFlockSkillAction('learn-now')");await ex("runFlockSkillAction('distill-now')");await ex("runFlockSkillAction('upload-now')");assert.deepStrictEqual(requests.slice(1).map(x=>[x[0],x[1].method]),[['/api/ai/flock/skill/learn-now','POST'],['/api/ai/flock/skill/distill-now','POST'],['/api/ai/flock/skill/upload-now','POST']]);
     ex('renderFlockSkill({study_size:768})');assert.strictEqual(q('#waterAiStudySize').textContent,'study.md：768 B');
   });
@@ -4005,6 +4087,28 @@ async function test(name,fn){
     assert(!backend.includes('cap_ok = await _report_capabilities(client, base, headers, token)'),'正式播放链路不再夹带 Capabilities');
     assert(backend.includes('def in_watch_window(')&&backend.includes('def next_window_start('),'后端要按总时间范围判断并推迟排期');
   });
+  await test('保活中心设置编辑中不被轮询回滚',async()=>{
+    run(slice('function syncKaSettingsForm(cfg){','async function refreshKaCenter(){'));
+    element('#kaConc').value='3';element('#kaRetry').value='7';
+    element('#kaWindowOn').value='1';element('#kaWindowStart').value='02:30';
+    element('#kaWindowEnd').value='05:30';element('#kaCapGlobalOn').checked=true;
+    run('kaSettingsDirty=true');
+    assert.strictEqual(run("syncKaSettingsForm({concurrency:1,retry_hours:4,window_enabled:0,window_start:'01:00',window_end:'06:00',cap_global_enabled:0})"),false,'编辑中必须拒绝轮询回填');
+    assert.strictEqual(element('#kaConc').value,'3');
+    assert.strictEqual(element('#kaRetry').value,'7');
+    assert.strictEqual(element('#kaWindowOn').value,'1');
+    assert.strictEqual(element('#kaWindowStart').value,'02:30');
+    assert.strictEqual(element('#kaWindowEnd').value,'05:30');
+    assert.strictEqual(element('#kaCapGlobalOn').checked,true);
+    run('kaSettingsDirty=false');
+    assert.strictEqual(run("syncKaSettingsForm({concurrency:2,retry_hours:6,window_enabled:0,window_start:'01:00',window_end:'06:00',cap_global_enabled:0})"),true,'未编辑时允许同步服务端配置');
+    assert.strictEqual(element('#kaConc').value,'2');
+    assert.strictEqual(element('#kaWindowOn').value,'0');
+    for(const id of ['kaConc','kaRetry','kaWindowOn','kaWindowStart','kaWindowEnd','kaCapGlobalOn'])assert(new RegExp('id="'+id+'"[^>]*markKaSettingsDirty').test(html),'设置控件要在用户操作时标记脏状态：'+id);
+    assert(js.includes("kaSettingsDirty=false;kaCapWindowsDirty=false;kaCapWindowsSig='';toast('设置已保存')"),'保存成功要清除脏状态再回读配置');
+    assert(js.includes('const seq=++kaRefreshSeq')&&js.includes('if(seq!==kaRefreshSeq'),'过期轮询响应不能覆盖保存后的新配置');
+    assert(js.includes('if(kaSettingsSaving)return')&&html.includes('id="kaSaveBtn"'),'保存按钮要防并发重复提交');
+  });
   await test('面板时间与日期控件统一复用自绘组件',async()=>{
     assert(html.includes("customElements.define('dt-picker'")&&html.includes('function openTimePicker(id, seconds)'),'要同时提供日期时间组件和带秒的时间滚轮');
     for(const id of ['waterAiSkillUnlimitedStart','waterAiSkillUnlimitedEnd','waterAiSkillDeepStart','waterAiSkillDeepEnd','peopleHistoryStart','peopleHistoryEnd'])assert(html.includes('id="'+id+'"')&&html.includes(`<dt-picker id="${id}"`),'日期时间字段要使用 dt-picker：'+id);
@@ -4119,7 +4223,7 @@ async function test(name,fn){
   });
   await test('原生选择框全部接入自绘智能选择器',async()=>{
     const selects=(html.match(/<select\b/g)||[]).length;
-    assert.strictEqual(selects,64,'页面原生 select 应包含消息草稿、统一执行规则、MiniApp 与网页签到环境预设，共 64 个');
+    assert.strictEqual(selects,66,'页面原生 select 应包含消息草稿、统一执行规则、MiniApp、网页签到环境预设、任务出口 IP 与时长累计方式，共 66 个');
     assert(html.includes('<style id="cs-select-styles">'),'缺少自绘选择器样式');
     assert(html.includes('.cs-native{position:absolute!important'),'原生 select 必须视觉隐藏但保留表单值');
     assert(html.includes('var FORCE_SHEET=new Set(['),'动态数据类 select 必须强制走底部面板');
@@ -4223,6 +4327,13 @@ async function test(name,fn){
     assert(items.some(x=>x.name==='保活中心'&&x.path.join(' › ')==='自动 › 观看保号 › 保活中心'),'保活中心路径必须为面包屑格式');
     assert(items.some(x=>x.name==='服务器管理'&&x.locked===true),'服务器管理必须标记为需解锁');
     assert(items.some(x=>x.name==='服务器终端'&&x.lockTarget==='serverLocked'),'服务器子页锁定后必须回落到解锁卡片');
+    assert(items.some(x=>x.key==='settings-chat-archive'&&x.name==='聊天归档'&&x.target==='archiveRetentionBlock'&&x.open==='setLearnPane'&&x.openArg==='people'),'聊天归档子栏目必须能搜索并定位到 AI 学习拓展画像页');
+    assert(items.some(x=>x.key==='settings-mimic'&&x.name==='说话风格蒸馏'&&x.target==='ownerMimicBlock'&&x.openArg==='people'),'说话风格蒸馏子栏目必须能搜索并定位');
+    assert(items.some(x=>x.key==='settings-owner-persona'&&x.name==='号主自画像'&&x.target==='ownerPersonaBlock'&&x.openArg==='people'),'号主自画像子栏目必须能搜索并定位');
+    assert(html.includes("if((wanted==='memory'||wanted==='people')&&typeof loadPeople==='function')loadPeople();"),'切换学习页签时必须刷新画像与归档数据');
+    assert(html.includes('function loadOwnerLearning(c)'),'号主画像、风格蒸馏和聊天归档必须独立并发加载，互不阻塞');
+    assert(html.includes('每收集到 10 条号主聊天样本自动在原有画像上增量蒸馏一次'),'面板必须说明每 10 条自动增量蒸馏');
+    assert(js.includes("每收集 '+step+' 条自动增量蒸馏"),'风格状态必须显示自动增量蒸馏规则与待处理数量');
   });
   await test('全局功能搜索：实时结果、最近使用与只定位不执行',async()=>{
     assert(featureSearchJs.includes('var MAX_RECENT = 6')&&featureSearchJs.includes('RECENT_KEY'),'最近使用必须最多 6 个并持久化');
