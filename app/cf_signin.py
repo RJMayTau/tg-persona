@@ -31,6 +31,8 @@ import uuid
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlsplit
 
+from . import cf_diag, human_mouse
+
 # 只用官方 Chrome：Playwright 自带的 Chromium 在 CF 挑战里基本拿不到 token，
 # 同一个出口 IP 换成官方 Chrome 就能过（实测）。所以不认 chromium/chromium-browser，
 # 也不读 Playwright 的浏览器缓存，找不到就明确报错让用户装。
@@ -53,6 +55,10 @@ CHROME_DEB_URL_ARM64 = "https://dl.google.com/linux/direct/google-chrome-stable_
 # 变量保留为空列表，方便以后按实际环境补非 SwiftShader 的参数。
 GL_ARGS = []
 
+# WebGL 伪装：默认关（以前全局强制 SwiftShader 时，部分站点的挑战反而更容易挂，
+# 所以退回默认关闭），只在任务里显式打开时才给这条任务加软件渲染 + 显卡字符串。
+WEBGL_ARGS = ["--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader"]
+
 # 只加 --lang 改不了 navigator.languages，真实中文环境报的是 zh-CN,zh。
 LANG_ARGS = ["--lang=zh-CN", "--accept-lang=zh-CN,zh;q=0.9"]
 
@@ -60,6 +66,47 @@ LANG_ARGS = ["--lang=zh-CN", "--accept-lang=zh-CN,zh;q=0.9"]
 # 两个阶段共用 main.py 的 CF_RUN_TIMEOUT（360 秒），给启动和收尾留余量。
 CF_NATIVE_TIMEOUT = 150
 CF_FALLBACK_TIMEOUT = 180
+
+# 一次签到里共用的现场：诊断对象和光标位置。签到浏览器由 main.py 串行调度，
+# 同一时刻只会跑一个，所以放模块级就够了，不用逐层透传。
+_DIAG = {"current": None}
+_MOUSE = {"cursor": human_mouse.Cursor()}
+
+
+def set_diag(diag):
+    """main.py 在每次签到开始时注入诊断对象；传 None 表示这轮不采集。"""
+    _DIAG["current"] = diag if isinstance(diag, dict) else None
+    return _DIAG["current"]
+
+
+def current_diag():
+    return _DIAG.get("current")
+
+
+def reset_cursor(viewport=None):
+    """新一次签到重新起手：光标不会从固定偏移“瞬移”回勾选框旁边。"""
+    return _MOUSE["cursor"].reset(viewport)
+
+
+def current_cursor():
+    return _MOUSE["cursor"]
+
+
+async def _collect_diag(page, target, timezone_name="", proxy_label=""):
+    """抓一次浏览器现场（指纹 + Turnstile 控件 + 挑战状态）。"""
+    diag = current_diag()
+    if not diag:
+        return
+    expected = diag.get("expected") if isinstance(diag.get("expected"), dict) else {}
+    try:
+        profile = browser_profile(target)
+    except Exception:  # noqa: BLE001
+        profile = {}
+    await cf_diag.collect(page, diag, {
+        "timezone": timezone_name or str(expected.get("timezone") or ""),
+        "is_mobile": profile.get("is_mobile"),
+        "proxy_label": proxy_label or str(expected.get("proxy_label") or ""),
+    })
 
 # 预设必须是一整套互相一致的参数：UA、窗口、viewport、移动端/触摸、DPR 不能拆开混搭。
 # current 是用户可见的「默认」模板：刻意不带 UA，保持官方 Chrome 在 Linux 上的真实默认 UA；
@@ -149,7 +196,7 @@ TARGET_FIELDS = ("id", "name", "bot", "start_cmd", "panel_kw", "btn_kw", "btn_ch
                  "success_kw", "auto", "auto_sign", "flow", "steps", "run_at", "run_end",
                  "browser_preset", "ua", "screen_width", "screen_height", "viewport_mode",
                  "viewport_width", "viewport_height", "is_mobile", "has_touch",
-                 "device_scale_factor")
+                 "device_scale_factor", "webgl_spoof")
 
 DEFAULTS = {
     "name": "",
@@ -319,6 +366,32 @@ def ensure_theme_params(url):
 # 只补浏览器侧最小的 Telegram WebView 桥。小程序里 @telegram-apps/sdk 初始化时会调用
 # TelegramWebviewProxy.postEvent；纯 Chromium 没有这个对象会抛 UnknownEnvError，
 # 页面路由直接进 Oops，连签到按钮都不会渲染。原生 WebView 已有该对象时不覆盖。
+# 真 Chrome 的页面里 window.chrome 是存在的，但无头/精简环境只有 loadTimes、csi、app，
+# 没有 runtime；以前写的是 `window.chrome = window.chrome || {runtime:{}}`，只要 chrome
+# 已存在就永远不会补上 runtime，于是 hasChrome=false 这个差异一直留在指纹里。
+STEALTH_JS = (
+    "(function(){"
+    "var c=window.chrome=window.chrome||{};"
+    "if(!c.runtime){"
+    "var noop=function(){};"
+    "var evt=function(){return {addListener:noop,removeListener:noop,hasListener:function(){return false;}};};"
+    "var miss=function(){throw new Error('Could not establish connection. "
+    "Receiving end does not exist.');};"
+    "var runtime={id:undefined,connect:miss,sendMessage:miss,"
+    "getManifest:function(){return {};},"
+    "getURL:function(p){return 'chrome-extension://invalid/'+String(p==null?'':p);},"
+    "onConnect:evt(),onMessage:evt(),onConnectExternal:evt(),onMessageExternal:evt()};"
+    "try{Object.defineProperty(c,'runtime',{value:runtime,writable:true,configurable:true,enumerable:true});}"
+    "catch(e){c.runtime=runtime;}"
+    "}"
+    "if(!c.app){c.app={isInstalled:false,getDetails:function(){return null;},"
+    "getIsInstalled:function(){return false;},"
+    "installState:function(cb){if(cb)cb('not_installed');},"
+    "InstallState:{DISABLED:'disabled',INSTALLED:'installed',NOT_INSTALLED:'not_installed'},"
+    "RunningState:{CANNOT_RUN:'cannot_run',READY_TO_RUN:'ready_to_run',RUNNING:'running'}};}"
+    "})();"
+)
+
 TG_WEBVIEW_BRIDGE_JS = (
     "window.TelegramWebviewProxy=window.TelegramWebviewProxy||{postEvent:function(){}};"
 )
@@ -472,6 +545,7 @@ def browser_profile(target):
         "is_mobile": is_mobile,
         "has_touch": has_touch,
         "device_scale_factor": dpr,
+        "webgl_spoof": webgl_mode(target.get("webgl_spoof")),
         "locale": "zh-CN",
     }
 
@@ -492,7 +566,48 @@ def native_extra_args(profile):
         args.append("--touch-events=enabled")
     if float(profile.get("device_scale_factor") or 1) != 1:
         args.append("--force-device-scale-factor=%g" % float(profile["device_scale_factor"]))
+    args.extend(webgl_args(profile))
     return args
+
+
+def webgl_mode(value):
+    """WebGL 伪装开关：只认 on / off，旧任务缺字段一律 off（保持原行为）。"""
+    return "on" if str(value or "").strip().lower() in ("on", "1", "true", "yes") else "off"
+
+
+def webgl_args(profile):
+    """WebGL 伪装开启时要加的启动参数；关闭时返回空，保证老任务完全不变。"""
+    if webgl_mode((profile or {}).get("webgl_spoof")) != "on":
+        return []
+    return list(WEBGL_ARGS)
+
+
+def webgl_identity(profile):
+    """按 UA 选一套常见的显卡标识，别让页面自己读出来是 SwiftShader。"""
+    ua = str((profile or {}).get("ua") or "").lower()
+    if "android" in ua:
+        return ("Qualcomm", "Adreno (TM) 650")
+    if "iphone" in ua or "ipad" in ua or "mac os x" in ua:
+        return ("Google Inc. (Apple)",
+                "ANGLE (Apple, ANGLE Metal Renderer: Apple M1, Unspecified Version)")
+    if "windows" in ua:
+        return ("Google Inc. (Intel)",
+                "ANGLE (Intel, Intel(R) UHD Graphics 630 (CFL GT2) Direct3D11 vs_5_0 ps_5_0, D3D11)")
+    return ("Google Inc. (Intel)",
+            "ANGLE (Intel, Mesa Intel(R) UHD Graphics 620 (KBL GT2), OpenGL 4.6)")
+
+
+def webgl_spoof_js(profile):
+    """覆盖 WEBGL_debug_renderer_info 与 VENDOR/RENDERER，其它参数原样放行。"""
+    vendor, renderer = webgl_identity(profile)
+    return (
+        "(function(){var V=%r,R=%r;"
+        "function patch(P){if(!P||P.__tgWebgl)return;P.__tgWebgl=1;var o=P.getParameter;"
+        "P.getParameter=function(p){if(p===37445||p===7936)return V;"
+        "if(p===37446||p===7937)return R;return o.apply(this,arguments);};}"
+        "patch(window.WebGLRenderingContext&&WebGLRenderingContext.prototype);"
+        "patch(window.WebGL2RenderingContext&&WebGL2RenderingContext.prototype);})();"
+        % (vendor, renderer))
 
 
 def normalize_env(raw):
@@ -532,6 +647,7 @@ def normalize_env(raw):
         "device_scale_factor": _float_range(
             raw.get("device_scale_factor", preset["device_scale_factor"]),
             preset["device_scale_factor"], 1, 4),
+        "webgl_spoof": webgl_mode(raw.get("webgl_spoof")),
     }
 
 
@@ -2126,8 +2242,11 @@ async def _turnstile_box_via_cdp(page):
                 pass
 
 
-async def _mouse_click_selector(page, selector):
-    """按元素真实位置点一下；先同步滚进视口，避开 locator.click 的可操作性等待。"""
+async def _mouse_click_selector(page, selector, log=None, source="portal"):
+    """按元素真实位置点一下；先同步滚进视口，避开 locator.click 的可操作性等待。
+
+    落点和路径都交给拟人鼠标，别让“开始验证”这一下瞬移过去。
+    """
     box = await page.evaluate(
         """(sel) => {
             const el = document.querySelector(sel);
@@ -2139,6 +2258,12 @@ async def _mouse_click_selector(page, selector):
         }""", selector)
     if not box:
         return False
+    try:
+        await _human_click_at(page, box["x"], box["y"], log or (lambda message: None),
+                              source=source)
+        return True
+    except Exception:  # noqa: BLE001
+        pass
     try:
         await page.mouse.move(box["x"] - 8, box["y"] + 6)
         await page.mouse.click(box["x"], box["y"])
@@ -2192,64 +2317,90 @@ async def _click_verify_portal(page, log, skip_text=""):
             }""", {"index": index, "marker": marker})
     except Exception:  # noqa: BLE001
         return False
-    if not await _mouse_click_selector(page, "[data-cf-verify-portal]"):
+    if not await _mouse_click_selector(page, "[data-cf-verify-portal]", log=log,
+                                       source="portal"):
         return False
     log("验证页：先点「%s」" % labels[index][:30])
     return True
 
 
-async def _click_turnstile(page, log):
-    """点 Turnstile 的勾选框：按 iframe 的真实位置点左侧方块，最接近真人。"""
+async def _page_viewport(page):
+    try:
+        size = getattr(page, "viewport_size", None)
+    except Exception:  # noqa: BLE001
+        size = None
+    if isinstance(size, dict) and size.get("width") and size.get("height"):
+        return (int(size["width"]), int(size["height"]))
+    try:
+        pair = await page.evaluate("() => [window.innerWidth, window.innerHeight]")
+        if isinstance(pair, list) and len(pair) == 2 and pair[0] and pair[1]:
+            return (int(pair[0]), int(pair[1]))
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+async def _human_click_at(page, x, y, log, attempt=0, source="cdp", label=""):
+    """按拟人轨迹走到落点再按下；坐标、走位点数、按压时长都记进诊断。"""
+    viewport = await _page_viewport(page)
+    started = time.monotonic()
+    record = await current_cursor().click(page, x, y, viewport=viewport)
+    record["total"] = round(time.monotonic() - started, 3)
+    if label:
+        record["label"] = str(label)[:20]
+    cf_diag.click(current_diag(), record, attempt=attempt, source=source)
+    log("点击（%s 落点）：(%d, %d)，走位 %s 点 / %s 秒，按下 %s ms"
+        % (source, record.get("x") or 0, record.get("y") or 0,
+           (record.get("approach") or {}).get("points", "?"),
+           (record.get("approach") or {}).get("seconds", "?"),
+           record.get("press_ms", "?")))
+    return record
+
+
+async def _click_turnstile(page, log, attempt=0):
+    """点 Turnstile 的勾选框：落点按 iframe 真实位置算，路径交给拟人鼠标。
+
+    每次尝试都会在勾选框内换一个落点，并从当前光标位置出发，不再三段直线
+    加固定 90ms 按压。
+    """
+    diag = current_diag()
+    candidates = []
     box = await _turnstile_box_via_cdp(page)
     if box and box.get("width", 0) >= 20:
-        x = box["x"] + 30
-        y = box["y"] + box["height"] / 2
-        try:
-            await page.mouse.move(x - 80, y - 40, steps=10)
-            await page.mouse.move(x - 25, y - 8, steps=8)
-            await page.mouse.move(x, y, steps=6)
-            await page.mouse.down()
-            await page.wait_for_timeout(90)
-            await page.mouse.up()
-            log("CDP 找到 Turnstile，按真实位置点了勾选框（x=%.0f y=%.0f）" % (x, y))
-            return True
-        except Exception as error:  # noqa: BLE001
-            log("CDP 点勾选框失败：%s" % type(error).__name__)
-    frames = await _turnstile_frames(page)
-    if not frames:
-        log("没找到 Turnstile iframe（页面 frames=%d），没法点勾选框" % len(page.frames))
+        candidates.append(("cdp", box, 30))
+    if not candidates:
+        for frame in await _turnstile_frames(page):
+            try:
+                handle = await frame.frame_element()
+            except Exception:  # noqa: BLE001
+                continue
+            try:
+                await handle.scroll_into_view_if_needed(timeout=2000)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                box = await handle.bounding_box()
+            except Exception:  # noqa: BLE001
+                box = None
+            if box:
+                candidates.append(("iframe", box, 21))
+    if not candidates:
+        log("没找到 Turnstile iframe（页面 frames=%d，CDP 也没看到）" % len(page.frames))
+        cf_diag.event(diag, "widget_missing", frames=len(page.frames))
         return False
-    for frame in frames:
+    rng = current_cursor().rng
+    for source, box, offset in candidates:
+        # 勾选框在控件左侧；每次尝试都在框内换个点，别三次都戳同一个像素
+        x = box["x"] + offset + rng.uniform(-3.5, 3.5)
+        y = box["y"] + box["height"] / 2 + rng.uniform(-3.0, 3.0)
         try:
-            handle = await frame.frame_element()
-        except Exception:  # noqa: BLE001
-            continue
-        try:
-            await handle.scroll_into_view_if_needed(timeout=2000)
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            box = await handle.bounding_box()
-        except Exception:  # noqa: BLE001
-            box = None
-        if not box:
-            log("Turnstile iframe 存在，但没拿到可见位置")
-            continue
-        # 勾选框固定在控件左侧约 20px 处、垂直居中
-        x = box["x"] + 21
-        y = box["y"] + box["height"] / 2
-        try:
-            await page.mouse.move(x - 90, y - 40, steps=12)
-            await page.mouse.move(x - 30, y - 8, steps=10)
-            await page.mouse.move(x, y, steps=8)
-            await page.mouse.down()
-            await page.wait_for_timeout(90)
-            await page.mouse.up()
-            log("按真实位置点了勾选框（x=%.0f y=%.0f）" % (x, y))
+            await _human_click_at(page, x, y, log, attempt=attempt, source=source)
+            log("%s 找到 Turnstile，按真实位置点了勾选框（x=%.0f y=%.0f）" % (source.upper(), x, y))
             return True
         except Exception as error:  # noqa: BLE001
-            log("点勾选框失败：%s" % type(error).__name__)
-    for frame in frames:
+            log("%s 点勾选框失败：%s" % (source.upper(), type(error).__name__))
+            cf_diag.event(diag, "click_error", error=type(error).__name__)
+    for frame in await _turnstile_frames(page):
         for selector in ('input[type=checkbox]', '[role=checkbox]', '#cf-stage'):
             try:
                 locator = frame.locator(selector).first
@@ -2536,10 +2687,12 @@ async def _wait_clearance(page, log, timeout=75):
         value = await _clearance_value(page)
         if value:
             log("拿到 cf_clearance（%d 位）" % len(value))
+            cf_diag.clearance(current_diag(), True)
             return True
         token = await _turnstile_token(page)
         if token:
             log("拿到 Turnstile token（%d 位），继续等 cf_clearance" % len(token))
+            cf_diag.token(current_diag(), len(token))
         await asyncio.sleep(3)
     log("等了 %d 秒仍没有 cf_clearance" % timeout)
     return False
@@ -2576,7 +2729,7 @@ async def _verify_area_debug(page):
         return ""
 
 
-async def _wait_confirm_ready(page, target, log, timeout=45, click_after=40, min_none=30,
+async def _wait_confirm_ready(page, target, log, timeout=60, click_after=40, min_none=30,
                               need_button=True, job_state=None):
     """三种情况都伺候：自己就验证好了 / 要手动点勾 / 干脆没有验证。
 
@@ -2592,11 +2745,14 @@ async def _wait_confirm_ready(page, target, log, timeout=45, click_after=40, min
     attempts = 0
     portal_clicked = False
     last_note = ""
+    diag = current_diag()
     confirm_text = str(target.get("confirm") or "立即签到")
     started = time.monotonic()
     wait_since = None
     last_click = 0.0
     deadline = started + timeout
+    # 点击节奏：真人不会 2 秒一次连着戳同一个点，会点一下、等反应、再挪一点重试。
+    next_click = started + click_after
     while time.monotonic() < deadline:
         if job_state and str(job_state.get("return_url") or "").strip():
             log("验证接口已返回 return_url，提前进入回机器人")
@@ -2607,6 +2763,7 @@ async def _wait_confirm_ready(page, target, log, timeout=45, click_after=40, min
                 wait_since = time.monotonic()
         else:
             wait_since = None
+        cf_diag.turnstile_state(diag, state, detail)
         if not portal_clicked and state == "none" and (time.monotonic() - started) >= 1:
             portal_clicked = True
             if await _click_verify_portal(page, log, skip_text=confirm_text):
@@ -2635,19 +2792,26 @@ async def _wait_confirm_ready(page, target, log, timeout=45, click_after=40, min
         token = await _turnstile_token(page)
         if token:
             log("拿到 Turnstile token（%d 位）" % len(token))
+            cf_diag.token(diag, len(token), bool(await _clearance_value(page)))
             return True
         now = time.monotonic()
-        if attempts < 3 and (now - last_click) >= 5 and ((now - started) >= click_after
-                             or (wait_since is not None
-                                 and (now - wait_since) >= 10)):
+        # 官方 next_click 管点击节奏；但勾选框已经渲染等了 10 秒时，第一次
+        # 点击不必等满 click_after（Levilde 验证后拖久会判请求异常）。之后仍
+        # 按 next_click 重试，且至少隔 5 秒，避免 token 出来前二次点击。
+        if attempts < 3 and (now - last_click) >= 5 and (
+                now >= next_click
+                or (attempts == 0 and wait_since is not None
+                    and (now - wait_since) >= 10)):
             attempts += 1
             last_click = now
             log("准备点人机验证勾选框（第 %d 次）" % attempts)
-            if await _click_turnstile(page, log):
+            if await _click_turnstile(page, log, attempt=attempts):
                 clicks += 1
                 log("人机验证点击次数：%d" % clicks)
+                next_click = time.monotonic() + random.uniform(3.4, 6.2)
             else:
                 log("第 %d 次没点到勾选框，继续等" % attempts)
+                next_click = time.monotonic() + 2.0
         await asyncio.sleep(1)
     return False
 
@@ -2927,7 +3091,7 @@ async def _wait_turnstile_done(page, log, timeout=30):
     return False
 
 
-async def _step_wait_cf(page, target, log, timeout=45, deadline=None):
+async def _step_wait_cf(page, target, log, timeout=60, deadline=None):
     """步骤一：等人机验证过。Turnstile 通过 / 拿到 token / 压根没控件都算；
     有的站还要 cf_clearance 才认，缺了先等一会。"""
     timeout = _budget_timeout(deadline, timeout)
@@ -2938,6 +3102,8 @@ async def _step_wait_cf(page, target, log, timeout=45, deadline=None):
     detail = await _clearance_domain(page)
     log("验证这一步过了，Cookie：%s（cf_clearance 域：%s）"
         % (", ".join(names) if names else "无", detail or "无"))
+    cf_diag.clearance(current_diag(), "cf_clearance" in set(names or []))
+    await _collect_diag(page, target)
     needs_clearance = _needs_clearance_before_click(target)
     if needs_clearance and not await _clearance_value(page):
         wait = 90 if target.get("_need_clearance") else 60
@@ -3165,12 +3331,77 @@ def _ai_text_match(candidate, wanted):
     return right in left or left in right
 
 
+async def _turnstile_widget_ready(page):
+    """Turnstile 控件是不是真的渲染出来了：CDP 框、challenge iframe、sitekey、window.turnstile 任一存在即可。
+
+    弹窗里那块空白区域不算“控件就绪”，AI 按坐标点上去等于没点，所以先问这个。
+    """
+    try:
+        if await _turnstile_box_via_cdp(page):
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        if await _turnstile_frames(page):
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        info = await page.evaluate(
+            """() => ({
+                ok: !!(document.querySelector('[data-sitekey]')
+                       || document.querySelector('iframe[src*="challenges.cloudflare.com"]')
+                       || (window.turnstile && window.turnstile.getResponse)),
+                ifr: document.querySelectorAll('iframe').length
+            })""")
+    except Exception:  # noqa: BLE001
+        return False
+    return bool(isinstance(info, dict) and info.get("ok"))
+
+
+async def _wait_turnstile_widget(page, log, timeout=25, poll=1.2):
+    """等 Turnstile 控件渲染完成再让 AI 去点；等不到就别盲点，直接说没渲染。"""
+    started = time.monotonic()
+    while True:
+        if await _turnstile_widget_ready(page):
+            waited = time.monotonic() - started
+            if waited >= 1.5:
+                log("Turnstile 控件渲染出来了（等了 %.0f 秒）" % waited)
+            return True
+        if time.monotonic() - started >= timeout:
+            log("等了 %d 秒 Turnstile 控件仍没渲染（没有 iframe、没有 sitekey），先不盲点"
+                % int(timeout))
+            cf_diag.event(current_diag(), "widget_not_ready", waited=int(timeout))
+            return False
+        await asyncio.sleep(poll)
+
+
+async def _diag_sample_cf(page, target=None):
+    """补采一次 Turnstile 现状：AI 点完也要把 token / cf_clearance 落进诊断。"""
+    diag = current_diag()
+    if not diag:
+        return
+    try:
+        state, detail = await _turnstile_state(page)
+        cf_diag.turnstile_state(diag, state, detail)
+        token = await _turnstile_token(page)
+        if token:
+            cf_diag.token(diag, len(token))
+        if await _clearance_value(page):
+            cf_diag.clearance(diag, True)
+        if target:
+            await _collect_diag(page, target)
+    except Exception as error:  # noqa: BLE001
+        cf_diag.event(diag, "diag_sample_error", error=type(error).__name__)
+
+
 async def _step_ai_control(page, target, goal_kind, arg, ai_click, log, deadline=None,
                            max_steps=8):
     """AI 操控模式：看截图 + 可见元素，自己决定点 CF 验证或签到按钮。
 
     它只负责 wait_cf / click 两类动作；等结果、回机器人仍按原脚本步骤走，
-    失败时直接报错，不会偷偷回退到脚本点击。
+    失败时直接报错，不会偷偷回退到脚本点击。AI 只决定点哪里，这一下仍按
+    拟人轨迹执行（`_human_click_at(source="ai")`），并写进诊断。
     """
     if not callable(ai_click):
         raise RuntimeError("AI 操控模式需要先在设置里启用支持图片输入的 AI API")
@@ -3179,9 +3410,15 @@ async def _step_ai_control(page, target, goal_kind, arg, ai_click, log, deadline
         goal = ("找到并点击页面上文字包含「%s」的按钮。若被 Cloudflare/Turnstile 挡住，"
                 "先点验证框，验证通过后再点目标按钮；确认已经点到目标按钮后返回 done。" % arg)
     else:
+        # 弹窗刚出来时 iframe 常常还没加载完，这时让 AI 点等于点空气；先等控件真的到位。
+        widget_ready = await _wait_turnstile_widget(
+            page, log, timeout=_budget_timeout(deadline, 25))
         await _ai_scroll_to_cf(page)
         goal = ("检查并处理 Cloudflare/Turnstile：有验证框或勾选框就先点它；"
                 "验证通过（或页面上本来就没有验证）后返回 done，不要点签到按钮。")
+        if not widget_ready:
+            goal += ("注意：页面上到现在还没有真正渲染出来的 Turnstile 控件（没有 iframe、"
+                     "没有 sitekey），不要对着空白区域盲点，先返回 wait 继续观察。")
     history = []
     clicks = 0
     matched = 0
@@ -3231,12 +3468,30 @@ async def _step_ai_control(page, target, goal_kind, arg, ai_click, log, deadline
                 history.append("第 %d 步：拒绝点击高风险按钮「%s」" % (index + 1, blocked))
                 log("AI 想点高风险按钮「%s」，已拒绝，重新观察" % blocked)
                 continue
+            if goal_kind == "wait_cf" and not await _turnstile_widget_ready(page):
+                history.append("第 %d 步：验证控件还没渲染，先不点" % (index + 1))
+                log("AI 想点验证框，但 Turnstile 控件还没渲染出来，这次先不盲点")
+                cf_diag.event(current_diag(), "ai_click_skipped", reason="widget_not_ready")
+                await page.wait_for_timeout(1500)
+                continue
             width = float((snapshot or {}).get("width") or 0)
             height = float((snapshot or {}).get("height") or 0)
             if width < 10 or height < 10:
                 raise RuntimeError("AI 读取页面尺寸失败")
-            await page.mouse.click(round(float(picked["x"]) * width),
-                                   round(float(picked["y"]) * height))
+            target_x = round(float(picked["x"]) * width)
+            target_y = round(float(picked["y"]) * height)
+            try:
+                await _human_click_at(page, target_x, target_y, log,
+                                      attempt=clicks + 1, source="ai",
+                                      label=str(picked.get("text") or ""))
+                cf_diag.event(current_diag(), "ai_click", x=target_x, y=target_y,
+                              kind=str(picked.get("kind") or "")[:12],
+                              label=str(picked.get("text") or "")[:40])
+            except Exception as error:  # noqa: BLE001
+                log("AI 点击落点执行失败，退回直接点：%s" % type(error).__name__)
+                cf_diag.event(current_diag(), "ai_click_error",
+                              error=type(error).__name__)
+                await page.mouse.click(target_x, target_y)
             clicks += 1
             label = str(picked.get("text") or "")
             if picked.get("kind") != "cf" and _ai_text_match(label, arg):
@@ -3506,6 +3761,9 @@ async def _drive_page(page, url, target, log, shot_dir, shots, navigate=True,
     """按 flow 一步步走：页面加载 → 各步骤 → 判定结果。每个站顺序不同，各配各的。"""
     steps = parse_flow(target)
     ai_mode = control_mode(target) == "ai"
+    diag = current_diag()
+    if isinstance(diag, dict):
+        diag.setdefault("expected", {})["needs_cf"] = bool(needs_cf(target))
     if ai_mode and not callable(ai_click):
         raise RuntimeError("这个目标是 AI 操控模式，但当前没有可用的 AI API；"
                            "请先在设置里启用支持图片输入的线路")
@@ -3567,6 +3825,16 @@ async def _drive_page(page, url, target, log, shot_dir, shots, navigate=True,
             pass
     page.on("response", _watch)
 
+    def _watch_cf(resp):
+        """只记挑战相关请求的状态码，用来区分「被拒」和「点了没反应」。"""
+        try:
+            url = str(resp.url or "")
+        except Exception:  # noqa: BLE001
+            return
+        if "challenges.cloudflare.com" in url or "/cdn-cgi/challenge-platform/" in url:
+            cf_diag.http_seen(current_diag(), resp.status, url)
+    page.on("response", _watch_cf)
+
     text = ""
     for attempt in (1, 2, 3):
         if deadline is not None and _budget_left(deadline) <= 1:
@@ -3590,6 +3858,9 @@ async def _drive_page(page, url, target, log, shot_dir, shots, navigate=True,
         else:
             log("小程序页面已加载（第 %d 次）" % attempt)
         await page.wait_for_timeout(2500)
+        # 页面稳定后抓一次现场：指纹、Turnstile 控件、挑战参数都记进诊断，
+        # 原始值进诊断文件，人话结论进面板。
+        await _collect_diag(page, target)
         scroll = await _scroll_to_top(page)
         if attempt == 1:
             log("页面滚动位置：%s → %s（滚动容器 %s 个）"
@@ -3666,6 +3937,7 @@ async def _drive_page(page, url, target, log, shot_dir, shots, navigate=True,
                 if name == "wait_cf" and ai_mode:
                     text = await _step_ai_control(page, target, "wait_cf", "", ai_click,
                                                   log, deadline=deadline)
+                    await _diag_sample_cf(page, target)
                 elif name == "click" and ai_mode:
                     text = await _step_ai_control(page, target, "click", arg, ai_click,
                                                   log, deadline=deadline)
@@ -3852,6 +4124,8 @@ async def _run_native(pw, chrome, display, url, target, proxy_cfg, log, shot_dir
                 job_state["shot_dir"] = shot_dir
                 job_state["shots"] = shots
             await page.bring_to_front()
+            # 接管后先记一次现场：验证结果出来后再看，就分不清是「没渲染」还是「被拒」了。
+            await _collect_diag(page, target)
             state, _ = await _turnstile_state(page)
             token = await _turnstile_token(page)
             log("接管时验证状态：%s%s" % (state, "，已拿到 token" if token else ""))
@@ -3871,7 +4145,7 @@ async def _run_native(pw, chrome, display, url, target, proxy_cfg, log, shot_dir
             # 不能因为流程里有 click 就把它当成「先点按钮再验证」的站。
             auto = (not has_click) or (has_follow and not first_is_click)
             # 自动签到型没有按钮可等，判定阈值只要 30 秒；有按钮的站得给足渲染时间
-            verify_timeout = _budget_timeout(deadline, 45 if auto else 110)
+            verify_timeout = _budget_timeout(deadline, 60 if auto else 110)
             if _budget_left(deadline) is not None and _budget_left(deadline) <= 1:
                 raise TimeoutError("原生阶段预算用完（卡在人机验证）")
             remaining = _budget_left(deadline)
@@ -3937,10 +4211,12 @@ async def _run_native(pw, chrome, display, url, target, proxy_cfg, log, shot_dir
 
 
 async def run_browser(url, target, proxy, log, shot_dir=None, state=None, refresh_url=None,
-                      follow_return=None, ai_click=None, timezone_name=""):
+                      follow_return=None, ai_click=None, timezone_name="", diag=None,
+                      proxy_label=""):
     """打开小程序页面 → 过 Turnstile → 点签到 → 回读结果。
 
     state 是 main.py 的任务 job，用于记录当前阶段和超时截图。
+    diag 是 main.py 传进来的诊断对象（dict），这里只往里写，不负责落库。
     """
     from playwright.async_api import async_playwright
 
@@ -3952,6 +4228,15 @@ async def run_browser(url, target, proxy, log, shot_dir=None, state=None, refres
     timezone_name = str(timezone_name or "Asia/Shanghai")
     xs = max(200, int(round(profile["screen_width"] * profile["device_scale_factor"])))
     ys = max(200, int(round(profile["screen_height"] * profile["device_scale_factor"])))
+    set_diag(diag)
+    cf_diag.set_mode(diag, "ai" if control_mode(target) == "ai" else "script")
+    if isinstance(diag, dict):
+        expected = diag.setdefault("expected", {})
+        expected["timezone"] = timezone_name
+        expected["webgl_spoof"] = webgl_mode(profile.get("webgl_spoof")) == "on"
+        if proxy_label:
+            expected["proxy_label"] = str(proxy_label)[:40]
+    reset_cursor((xs, ys))
     display = ensure_display(xs, ys, log)
     headless = not bool(display)
     proxy_cfg = _proxy_of(proxy)
@@ -4061,7 +4346,7 @@ async def _run_browser_session(pw, chrome, display, headless, url, target, proxy
             "--disable-backgrounding-occluded-windows",
             "--disable-renderer-backgrounding",
             "--disable-background-timer-throttling",
-        ] + LANG_ARGS + GL_ARGS,
+        ] + LANG_ARGS + GL_ARGS + webgl_args(profile),
     )
     # 每个任务独立设置 UA、screen、viewport、移动端/触摸和 DPR；timezone 统一跟随面板。
     # Playwright 没有原生 Chrome 的 --app 窗口；viewport 关闭时用窗口内容区尺寸兜底，
@@ -4087,11 +4372,16 @@ async def _run_browser_session(pw, chrome, display, headless, url, target, proxy
         context_kwargs["proxy"] = proxy_cfg
     context = await browser.new_context(**context_kwargs)
     context.set_default_timeout(20000)
-    await context.add_init_script(
+    init_script = (
         "Object.defineProperty(navigator,'webdriver',{get:()=>undefined});"
-        "window.chrome=window.chrome||{runtime:{}};"
-        + TG_WEBVIEW_BRIDGE_JS
+        + STEALTH_JS + TG_WEBVIEW_BRIDGE_JS
     )
+    if webgl_mode(profile.get("webgl_spoof")) == "on":
+        vendor, renderer = webgl_identity(profile)
+        init_script += webgl_spoof_js(profile)
+        log("WebGL 伪装：软件渲染 + 显卡标成 %s / %s（仅这条任务）"
+            % (vendor, renderer.split(",")[0][:40]))
+    await context.add_init_script(init_script)
     page = await context.new_page()
     if state is not None:
         state["page"] = page

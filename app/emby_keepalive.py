@@ -205,9 +205,11 @@ ACCOUNT_DEFAULTS = {
     "dur_max_sec": 300,
     "quota_days": 14,
     "quota_minutes": 20,
+    "quota_mode": "rolling",        # rolling 滚动N天 | calendar 按自然日划分N天窗口
 }
 
 DURATION_MODES = ("bytes", "range", "quota")
+QUOTA_MODES = ("rolling", "calendar")
 WATCH_MODES = ("latest", "continue", "series")
 CONTINUE_PERCENT = 70          # 进度低于 70% 视为没看完，下一次继续这一集
 CONTINUE_HISTORY_LIMIT = 30    # 最多回溯多少条播放历史，避免一部烂片卡住整个任务
@@ -235,10 +237,11 @@ CREATE TABLE IF NOT EXISTS emby_accounts (
     clean_userdata INTEGER NOT NULL DEFAULT 0, notify_mode TEXT NOT NULL DEFAULT 'all',
     duration_mode TEXT NOT NULL DEFAULT 'bytes', dur_min_sec INTEGER NOT NULL DEFAULT 180,
     dur_max_sec INTEGER NOT NULL DEFAULT 300, quota_days INTEGER NOT NULL DEFAULT 14,
-    quota_minutes INTEGER NOT NULL DEFAULT 20,
+    quota_minutes INTEGER NOT NULL DEFAULT 20, quota_mode TEXT NOT NULL DEFAULT 'rolling',
     cap_windows TEXT DEFAULT NULL,
     weak_net_mode TEXT NOT NULL DEFAULT 'on', seek_mode TEXT NOT NULL DEFAULT 'on',
     ending_action TEXT NOT NULL DEFAULT 'keep',
+    proxy_node TEXT NOT NULL DEFAULT '',
     watch_mode TEXT NOT NULL DEFAULT 'latest',
     watch_series_id TEXT NOT NULL DEFAULT '',
     watch_series_name TEXT NOT NULL DEFAULT '',
@@ -318,6 +321,7 @@ _ACCOUNT_DURATION_COLS = (
     ("dur_max_sec", "INTEGER NOT NULL DEFAULT 300"),
     ("quota_days", "INTEGER NOT NULL DEFAULT 14"),
     ("quota_minutes", "INTEGER NOT NULL DEFAULT 20"),
+    ("quota_mode", "TEXT NOT NULL DEFAULT 'rolling'"),
 )
 _ACCOUNT_CAP_COLS = (
     ("cap_windows", "TEXT DEFAULT NULL"),
@@ -341,6 +345,16 @@ _ACCOUNT_WATCH_COLS = (
     ("series_done_at", "INTEGER NOT NULL DEFAULT 0"),
     ("series_done_name", "TEXT NOT NULL DEFAULT ''"),
 )
+
+
+def normalize_proxy_node(value) -> str:
+    """任务出口：空串=跟随默认；direct=本机直连；其余是出口节点 id。"""
+    raw = str(value or "").strip()
+    if raw in ("", "follow", "default"):
+        return ""
+    if raw == "direct":
+        return "direct"
+    return raw[:60]
 
 
 def normalize_watch_mode(value, default: str = "latest") -> str:
@@ -459,6 +473,23 @@ def _ensure_account_task_option_cols(db) -> None:
 _ACCOUNT_ICON_COLS = (
     ("icon_url", "TEXT NOT NULL DEFAULT ''"),
 )
+
+_ACCOUNT_PROXY_COLS = (
+    ("proxy_node", "TEXT NOT NULL DEFAULT ''"),
+)
+
+
+
+def _ensure_account_proxy_cols(db) -> None:
+    """老库补列：空串=跟随「出口IP设置」的默认出口，行为与升级前一致。"""
+    try:
+        have = {row[1] for row in db.execute("PRAGMA table_info(emby_accounts)").fetchall()}
+        for name, decl in _ACCOUNT_PROXY_COLS:
+            if name not in have:
+                db.execute("ALTER TABLE emby_accounts ADD COLUMN %s %s" % (name, decl))
+        db.commit()
+    except Exception:
+        log.warning("观看任务出口 IP 字段迁移失败", exc_info=True)
 
 
 def _ensure_account_icon_cols(db) -> None:
@@ -619,6 +650,7 @@ def init_schema(db) -> None:
     _ensure_account_task_option_cols(db)
     _ensure_account_watch_cols(db)
     _ensure_account_icon_cols(db)
+    _ensure_account_proxy_cols(db)
     _ensure_job_target_cols(db)
     _ensure_job_queue_cols(db)
     _migrate_per_task_config(db)
@@ -980,6 +1012,85 @@ def stream_rate_bytes(size_bytes: int, bit_rate: int, runtime_sec: int) -> float
     return 0.0
 
 
+MIN_STREAM_FLOOR = 1024 * 1024        # 至少真正读到 1MB，纯心跳不算观看成功
+MIN_STREAM_CEIL = 10 * 1024 * 1024    # 最低值再高也不超过 10MB，避免低码率小站被误杀
+MIN_STREAM_RATIO = 0.1                # 或本次计划所需流量的 10%，取较大者
+
+
+def minimum_stream_bytes(play_sec: int, rate: float,
+                         size_bytes: int = 0, cap_bytes: int = 0) -> int:
+    """判定观看成功的最低实际拉流量：零字节/只有响应头一律不算成功。
+
+    有码率时按「计划时长所需字节的 10%」估一个下限，夹在 1~10MB；
+    再被文件大小（最多一半）和本次流量上限压住，避免小文件测试片被误判。
+    码率未知时只要求 1MB（同样不能超过文件大小）。
+    """
+    planned = max(1, _as_int(play_sec, 1)) * max(0.0, float(rate or 0))
+    need = max(MIN_STREAM_FLOOR, min(int(planned * MIN_STREAM_RATIO), MIN_STREAM_CEIL))
+    size_bytes = _as_int(size_bytes, 0)
+    if size_bytes > 0:
+        need = min(need, max(256 * 1024, int(size_bytes * 0.5)))
+    else:
+        # 站点没报文件大小时无法按比例估，只要求 1MB，避免把正常小站误杀。
+        need = MIN_STREAM_FLOOR
+    cap_bytes = _as_int(cap_bytes, 0)
+    if cap_bytes > 0:
+        need = min(need, cap_bytes)
+    return max(1, need)
+
+
+UNUSUAL_SOURCE_CONTAINERS = ("strm", "m3u", "m3u8", "hls", "mpd", "dash")
+UNUSUAL_SOURCE_SUFFIXES = (".strm", ".m3u", ".m3u8", ".mpd")
+UNUSUAL_SOURCE_PROTOCOLS = ("hls", "httplivestreaming", "m3u8")
+
+
+def unusual_source_kind(source: dict) -> str:
+    """识别「拉流量天然偏小」的来源：strm / hls（含 m3u、m3u8、mpd）。
+
+    只在能从 Emby 元数据里明确判断时返回类型，判断不出来一律返回 ""，
+    让这类来源继续按普通视频的最低拉流量门槛检查，避免凭 Size=0 放宽。
+    """
+    src = source or {}
+    container = str(src.get("container") or src.get("Container") or "").strip().lower()
+    path = str(src.get("path") or src.get("Path") or "").strip().lower()
+    name = str(src.get("name") or src.get("Name") or "").strip().lower()
+    protocol = str(src.get("protocol") or src.get("Protocol") or "").strip().lower()
+    for value in (container, path, name):
+        if not value:
+            continue
+        if value == "strm" or value.endswith(".strm"):
+            return "strm"
+    for value in (container, path, name):
+        if not value:
+            continue
+        if value in UNUSUAL_SOURCE_CONTAINERS:
+            return "hls"
+        for suffix in UNUSUAL_SOURCE_SUFFIXES:
+            if value.endswith(suffix) and suffix != ".strm":
+                return "hls"
+    if protocol in UNUSUAL_SOURCE_PROTOCOLS:
+        return "hls"
+    if bool(src.get("is_infinite_stream") or src.get("IsInfiniteStream")):
+        return "hls"
+    return ""
+
+
+def stream_threshold_ok(stream_bytes: int, min_bytes: int, kind: str = "") -> bool:
+    """本次实际拉流够不够观看成功的门槛。
+
+    普通视频照旧按 minimum_stream_bytes() 比较；
+    STRM / HLS 这类来源本身只有一个壳或几 KB 的播放列表，服务端已经在按心跳
+    记录观看时长，只要真读到数据就不再按 1MB 门槛判失败。
+    零字节（完全没数据）任何来源都不算成功。
+    """
+    got = max(0, _as_int(stream_bytes))
+    if got <= 0:
+        return False
+    if kind:
+        return True
+    return got >= max(1, _as_int(min_bytes))
+
+
 def next_stream_bytes(pos_ticks: int, bytes_read: int, rate: float, cap: int,
                       readahead_sec: int = STREAM_READAHEAD_SEC,
                       segment_bytes: int = SEGMENT_MB * 1024 * 1024) -> int:
@@ -1044,21 +1155,79 @@ def target_play_sec(mode: str, dur: dict, runtime_sec: int, bit_rate: int,
     return max(10, int(want))
 
 
+def normalize_quota_mode(value) -> str:
+    """累计方式：rolling 滚动窗口 | calendar 自然日（本地时区 00:00 重置）。"""
+    text = str(value or "").strip().lower()
+    if text in ("calendar", "day", "daily", "natural"):
+        return "calendar"
+    return "rolling"
+
+
+def local_midnight(ts: Optional[int] = None) -> int:
+    """本地时区当天 00:00 的时间戳。"""
+    stamp = datetime.fromtimestamp(int(ts if ts is not None else _now()))
+    return int(stamp.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+
+
 def quota_since(days: int) -> int:
     return _now() - max(1, min(90, _as_int(days, 14))) * 86400
 
 
-def quota_progress(db, account_id: int, days: int, target_minutes: int) -> dict:
-    """窗口内累计观看（只算成功记录），返回剩余秒数与完成度。"""
+def _clip_sec(began: int, finished: int, start: int, end: int) -> int:
+    """一段观看记录落在 [start, end) 内的秒数，用于跨午夜 / 跨窗口边界拆分。"""
+    return max(0, min(finished, end) - max(began, start))
+
+
+def calendar_window_start(days: int, ts: Optional[int] = None) -> int:
+    """自然日模式的窗口起点：含当天在内往前数 N 天的 00:00。
+
+    21 天窗口在 14 日就是 上月25日 00:00（14 日 + 往前 20 天），
+    和滚动窗口的“此刻减 21*86400”不同，边界永远落在整天上。
+    """
+    days = max(1, min(90, _as_int(days, 14)))
+    return local_midnight(ts) - (days - 1) * 86400
+
+
+def quota_progress(db, account_id: int, days: int, target_minutes: int,
+                   mode: str = "rolling") -> dict:
+    """统计窗口内累计观看（只算成功记录），返回剩余秒数与完成度。
+
+    rolling：最近 N 天滚动窗口（此刻往前推 N*86400 秒）。
+    calendar：按自然日划分的 N 天窗口（含今天的整天），每天 00:00 平移一天，
+    周期填 1 天时就等于「每天 00:00 重置」；跨午夜的记录按日期拆分计入。
+    """
     days = max(1, min(90, _as_int(days, 14)))
     target_sec = max(1, min(600, _as_int(target_minutes, 20))) * 60
+    mode = normalize_quota_mode(mode)
+    now = _now()
+    if mode == "calendar":
+        today_start = local_midnight(now)
+        window_start = calendar_window_start(days, now)
+        rows = db.execute(
+            "SELECT play_sec, finished_at FROM emby_runs "
+            "WHERE account_id=? AND ok=1 AND finished_at>=? "
+            "ORDER BY finished_at ASC, id ASC", (account_id, window_start)).fetchall()
+        watched = 0
+        watched_today = 0
+        for row in rows:
+            played = max(0, _as_int(row["play_sec"]))
+            finished = _as_int(row["finished_at"])
+            began = finished - played
+            watched += _clip_sec(began, finished, window_start, now)
+            watched_today += _clip_sec(began, finished, today_start, now)
+        return {"mode": mode, "period": mode, "days": days,
+                "day_start": window_start, "today_start": today_start,
+                "watched_today_sec": watched_today,
+                "target_sec": target_sec, "watched_sec": watched,
+                "remaining_sec": max(0, target_sec - watched), "runs": len(rows),
+                "pct": min(100, int(watched * 100 / target_sec))}
     row = db.execute(
         "SELECT COALESCE(SUM(play_sec),0) AS s, COUNT(*) AS n FROM emby_runs "
         "WHERE account_id=? AND ok=1 AND finished_at>=?",
         (account_id, quota_since(days))).fetchone()
     watched = _as_int(row["s"]) if row else 0
     runs = _as_int(row["n"]) if row else 0
-    return {"days": days, "target_sec": target_sec, "watched_sec": watched,
+    return {"mode": mode, "period": mode, "days": days, "target_sec": target_sec, "watched_sec": watched,
             "remaining_sec": max(0, target_sec - watched), "runs": runs,
             "pct": min(100, int(watched * 100 / target_sec))}
 
@@ -1072,14 +1241,42 @@ def quota_watch_plan(base_sec: int) -> int:
 
 
 def quota_next_free_at(db, account_id: int, days: int, target_minutes: int,
-                       grace_sec: int = 60) -> int:
-    """累计观看已达标时，返回最早一条成功记录滚出窗口、重新需要观看的时间。
+                       mode: str = "rolling", grace_sec: int = 60) -> int:
+    """累计观看已达标时，返回重新需要观看的时间。
 
+    rolling：最早一条成功记录滚出窗口的时刻。
+    calendar：窗口每天 00:00 整体前移一天，最早那天掉出窗口后累计重新不足的时刻。
     随机排期如果落在 quota 窗口内，会反复空跑并把下一次执行继续往后推，
-    最终可能跨过整个周期。这里按窗口内成功记录逐条释放，算出真正
-    重新缺时长的时刻，作为下一次检查时间。
+    最终可能跨过整个周期。这里算出真正重新缺时长的时刻，作为下一次检查时间。
     """
     days = max(1, min(90, _as_int(days, 14)))
+    if normalize_quota_mode(mode) == "calendar":
+        progress = quota_progress(db, account_id, days, target_minutes, "calendar")
+        if progress["remaining_sec"] > 0:
+            return 0
+        # 自然日窗口每天 00:00 整体前移一天：最早那天的记录掉出窗口，
+        # 累计才会重新不足。找到第一个掉出后仍够量的午夜就是下次该看的时刻。
+        target_sec = progress["target_sec"]
+        now = _now()
+        window_start = progress["day_start"]
+        rows = db.execute(
+            "SELECT play_sec, finished_at FROM emby_runs "
+            "WHERE account_id=? AND ok=1 AND finished_at>=? "
+            "ORDER BY finished_at ASC, id ASC", (account_id, window_start)).fetchall()
+        runs = []
+        for row in rows:
+            played = max(0, _as_int(row["play_sec"]))
+            finished = _as_int(row["finished_at"])
+            runs.append((finished - played, finished))
+        base = local_midnight(now)
+        for step in range(1, days + 1):
+            # 第 step 个午夜之后，窗口起点整体前移 step 天，最早那天的记录掉出去。
+            start = window_start + step * 86400
+            total = sum(max(0, finished - max(began, start))
+                        for began, finished in runs)
+            if total < target_sec:
+                return base + step * 86400 + grace_sec
+        return base + days * 86400 + grace_sec
     target_sec = max(1, min(600, _as_int(target_minutes, 20))) * 60
     rows = db.execute(
         "SELECT finished_at, play_sec FROM emby_runs "
@@ -1400,18 +1597,20 @@ def account_duration(account: dict) -> dict:
         lo, hi = hi, lo
     return {"mode": mode, "dur_min_sec": lo, "dur_max_sec": hi,
             "quota_days": pick("quota_days", ACCOUNT_DEFAULTS["quota_days"], 1, 90),
-            "quota_minutes": pick("quota_minutes", ACCOUNT_DEFAULTS["quota_minutes"], 1, 600)}
+            "quota_minutes": pick("quota_minutes", ACCOUNT_DEFAULTS["quota_minutes"], 1, 600),
+            "quota_mode": normalize_quota_mode(account.get("quota_mode"))}
 
 
 def duration_columns(data: dict, base: dict = None) -> dict:
     """把请求体里的观看时长字段规范化成待写库的列。"""
     src = dict(base or {})
     src.update({k: v for k, v in (data or {}).items() if k in
-                ("duration_mode", "dur_min_sec", "dur_max_sec", "quota_days", "quota_minutes")})
+                ("duration_mode", "dur_min_sec", "dur_max_sec", "quota_days", "quota_minutes",
+                 "quota_mode")})
     d = account_duration(src)
     return {"duration_mode": d["mode"], "dur_min_sec": d["dur_min_sec"],
             "dur_max_sec": d["dur_max_sec"], "quota_days": d["quota_days"],
-            "quota_minutes": d["quota_minutes"]}
+            "quota_minutes": d["quota_minutes"], "quota_mode": d["quota_mode"]}
 
 
 def save_config(db, patch: dict) -> dict:
@@ -1517,7 +1716,8 @@ def public_account(row) -> dict:
 
 
 AI_FIELDS = {"interval_days", "stream_cap_mb", "clean_userdata", "notify_mode",
-             "duration_mode", "dur_min_sec", "dur_max_sec", "quota_days", "quota_minutes"}
+             "duration_mode", "dur_min_sec", "dur_max_sec", "quota_days", "quota_minutes",
+             "quota_mode"}
 
 
 def ai_suggestion_ok(field, value):
@@ -1526,9 +1726,10 @@ def ai_suggestion_ok(field, value):
         return False
     if field == "clean_userdata":
         return isinstance(value, bool)
-    if field in ("notify_mode", "duration_mode"):
+    if field in ("notify_mode", "duration_mode", "quota_mode"):
         return value in ({"all", "fail", "off"} if field == "notify_mode"
-                         else {"bytes", "range", "quota"})
+                         else (QUOTA_MODES if field == "quota_mode"
+                               else {"bytes", "range", "quota"}))
     if type(value) not in (int, float):
         return False
     limits = {"interval_days": (0.1, 60), "stream_cap_mb": (20, 3072),
@@ -1548,7 +1749,8 @@ def list_accounts(db) -> List[dict]:
         data["duration_mode"] = dur["mode"]
         data["duration"] = {"mode": dur["mode"], "min_sec": dur["dur_min_sec"],
                             "max_sec": dur["dur_max_sec"], "quota_days": dur["quota_days"],
-                            "quota_minutes": dur["quota_minutes"]}
+                            "quota_minutes": dur["quota_minutes"],
+                            "quota_mode": dur["quota_mode"]}
         data["cap_mb_effective"] = effective_cap_mb(data)
         data["weak_net_mode"] = normalize_feature_mode(data.get("weak_net_mode"))
         data["seek_mode"] = normalize_feature_mode(data.get("seek_mode"))
@@ -1568,7 +1770,8 @@ def list_accounts(db) -> List[dict]:
             "clean" if data["ending_action"] == "clean" else data["ending_action"])
         if data["watch_mode"] == "series" and data["next_ending_action"] == "clean":
             data["next_ending_action"] = "keep"
-        data["quota"] = quota_progress(db, row["id"], dur["quota_days"], dur["quota_minutes"])
+        data["quota"] = quota_progress(db, row["id"], dur["quota_days"], dur["quota_minutes"],
+                                       dur["quota_mode"])
         data["quota"]["mode"] = dur["mode"]
         raw_caps = data.get("cap_windows")
         data["cap_windows"] = account_cap_windows(raw_caps)
@@ -1644,6 +1847,7 @@ def create_account(db, payload: dict) -> dict:
         "clean" if payload.get("clean_userdata") in (1, True, "1") else "keep")
     if watch_mode == "series" and ending == "clean":
         ending = "keep"
+    proxy_node = normalize_proxy_node(payload.get("proxy_node"))
     cap_windows_json = None
     if "cap_windows" in payload and payload.get("cap_windows") is not None:
         cap_windows_json = json.dumps(normalize_cap_windows(
@@ -1655,9 +1859,10 @@ def create_account(db, payload: dict) -> dict:
         "INSERT INTO emby_accounts(name,icon_url,base_url,username,password,api_key,user_id,access_token,"
         "client,device,version,ua,device_id,template_key,mode,enabled,interval_days,stream_cap_mb,"
         "clean_userdata,notify_mode,duration_mode,dur_min_sec,dur_max_sec,quota_days,quota_minutes,"
-        "cap_windows,weak_net_mode,seek_mode,ending_action,watch_mode,watch_series_id,watch_series_name,"
+        "quota_mode,"
+        "cap_windows,weak_net_mode,seek_mode,ending_action,proxy_node,watch_mode,watch_series_id,watch_series_name,"
         "next_run_at,created_at) "
-        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (name, icon_url, base, str(payload.get("username") or "").strip()[:120],
          str(payload.get("password") or ""), str(payload.get("api_key") or "").strip()[:400],
          str(payload.get("user_id") or "").strip()[:120], "",
@@ -1666,8 +1871,8 @@ def create_account(db, payload: dict) -> dict:
          interval, cap_mb, 0 if ending in ("mark", "keep") else 1,
          payload.get("notify_mode") if payload.get("notify_mode") in ("all", "fail", "off") else "all",
          dur["duration_mode"], dur["dur_min_sec"], dur["dur_max_sec"],
-         dur["quota_days"], dur["quota_minutes"], cap_windows_json,
-         weak_mode, seek_mode, ending, watch_mode, watch_series_id, watch_series_name,
+         dur["quota_days"], dur["quota_minutes"], dur["quota_mode"], cap_windows_json,
+         weak_mode, seek_mode, ending, proxy_node, watch_mode, watch_series_id, watch_series_name,
          first_run_at(now) if enabled else 0, now),
     )
     db.commit()
@@ -1766,13 +1971,15 @@ def update_account(db, account_id: int, payload: dict) -> dict:
     if "icon_url" in payload:
         changes["icon_url"] = normalize_icon_url(payload.get("icon_url"))
     if any(k in payload for k in ("duration_mode", "dur_min_sec", "dur_max_sec",
-                                  "quota_days", "quota_minutes")):
+                                  "quota_days", "quota_minutes", "quota_mode")):
         changes.update(duration_columns(payload, dict(row)))
     if "cap_windows" in payload:
         raw_caps = payload.get("cap_windows")
         changes["cap_windows"] = None if raw_caps is None else json.dumps(
             normalize_cap_windows(raw_caps, fallback=cap_default_windows(), strict=True),
             ensure_ascii=False)
+    if "proxy_node" in payload:
+        changes["proxy_node"] = normalize_proxy_node(payload.get("proxy_node"))
     if "weak_net_mode" in payload:
         changes["weak_net_mode"] = normalize_feature_mode(payload.get("weak_net_mode"))
     if "seek_mode" in payload:
@@ -2349,6 +2556,20 @@ def _finish(db, key: str, account: dict, job_id: int, result: dict, cfg: dict,
     if not probe:
         if ok:
             next_at = now + int(next_run_offset_ms(account["interval_days"]) / 1000)
+            dur = account_duration(account)
+            if dur["mode"] == "quota" and dur["quota_mode"] == "calendar":
+                progress = quota_progress(db, account["id"], dur["quota_days"],
+                                          dur["quota_minutes"], "calendar")
+                if progress["remaining_sec"] > 0:
+                    # 1 天周期就是「今天必须看够」：10~30 分钟后再补一次。
+                    # 多天周期没有每日硬要求，保持原来的随机排期慢慢凑。
+                    if progress["days"] <= 1:
+                        next_at = now + random.randint(600, 1800)
+                else:
+                    next_at = (quota_next_free_at(db, account["id"], dur["quota_days"],
+                                                  dur["quota_minutes"], "calendar")
+                               or local_midnight(now) + dur["quota_days"] * 86400) \
+                        + random.randint(60, 1800)
             db.execute("UPDATE emby_accounts SET last_run_at=?, last_result='success', last_detail=?, "
                        "next_run_at=?, retry_at=0, fail_count=0, circuit_until=0 WHERE id=?",
                        (now, msg, next_at, account["id"]))
@@ -2407,6 +2628,22 @@ def item_watch_state(item: dict) -> dict:
         "last_played": str(user_data.get("LastPlayedDate") or ""),
         "runtime_ticks": runtime_ticks,
     }
+
+
+def last_played_stamp(item: dict) -> str:
+    """最近播放时间的字符串键，用来合并 IsResumable / IsPlayed 两个列表。
+
+    Emby 的官方位置是 UserData.LastPlayedDate，且需要在 Fields 里带
+    UserDataLastPlayedDate 才会返回；个别服务把它放在条目根上的 DatePlayed，
+    这里一并兜底。缺字段时返回空串，排序就退化成两条列表各自的顺序。
+    """
+    item = item if isinstance(item, dict) else {}
+    user_data = item.get("UserData") if isinstance(item.get("UserData"), dict) else {}
+    for value in (user_data.get("LastPlayedDate"), item.get("DatePlayed")):
+        text = str(value or "").strip()
+        if text:
+            return text
+    return ""
 
 
 def item_can_resume(item: dict) -> bool:
@@ -2602,24 +2839,46 @@ async def run_keepalive(db, account: dict, job_id: Optional[int] = None,
         quota = None
         quota_full = False
         if duration_mode == "quota":
-            quota = quota_progress(db, account["id"], dur["quota_days"], dur["quota_minutes"])
-            step("查看观看时长任务", True, "%d 天内已看 %.1f / %d 分钟" % (
-                quota["days"], quota["watched_sec"] / 60.0, quota["target_sec"] // 60))
+            quota = quota_progress(db, account["id"], dur["quota_days"], dur["quota_minutes"],
+                                   dur["quota_mode"])
+            if dur["quota_mode"] == "calendar" and quota["days"] <= 1:
+                step("查看观看时长任务", True, "今日已看 %.1f / %d 分钟（自然日，00:00 重置）" % (
+                    quota["watched_sec"] / 60.0, quota["target_sec"] // 60))
+            elif dur["quota_mode"] == "calendar":
+                step("查看观看时长任务", True, "最近 %d 个自然日已看 %.1f / %d 分钟（今日 %.1f 分钟）" % (
+                    quota["days"], quota["watched_sec"] / 60.0,
+                    quota["target_sec"] // 60, quota.get("watched_today_sec", 0) / 60.0))
+            else:
+                step("查看观看时长任务", True, "%d 天内已看 %.1f / %d 分钟" % (
+                    quota["days"], quota["watched_sec"] / 60.0, quota["target_sec"] // 60))
             quota_full = quota["remaining_sec"] <= 0
             if quota_full and not target_id and not manual:
-                msg = "本周期已达标（%d 天累计 %.1f/%d 分钟），本次不重复观看" % (
-                    quota["days"], quota["watched_sec"] / 60.0, quota["target_sec"] // 60)
+                if dur["quota_mode"] == "calendar" and quota["days"] <= 1:
+                    msg = "今日已达标（今日累计 %.1f/%d 分钟），本次不重复观看" % (
+                        quota["watched_sec"] / 60.0, quota["target_sec"] // 60)
+                elif dur["quota_mode"] == "calendar":
+                    msg = "本周期已达标（最近 %d 个自然日累计 %.1f/%d 分钟），本次不重复观看" % (
+                        quota["days"], quota["watched_sec"] / 60.0, quota["target_sec"] // 60)
+                else:
+                    msg = "本周期已达标（%d 天累计 %.1f/%d 分钟），本次不重复观看" % (
+                        quota["days"], quota["watched_sec"] / 60.0, quota["target_sec"] // 60)
                 step("已达标", True, msg)
                 return {"ok": True, "msg": msg, "steps": steps, "reason": "",
                         "item": "", "play_sec": 0, "bytes": 0,
                         "quota_full": True,
                         "quota_next_at": quota_next_free_at(
-                            db, account["id"], dur["quota_days"], dur["quota_minutes"])}
+                            db, account["id"], dur["quota_days"], dur["quota_minutes"],
+                            dur["quota_mode"])}
             # 手动执行按任务设置的完整时长观看，不按周期剩余时长折算；
             # 自动任务按剩余时长观看。两者都在目标上随机多出 10 秒~3 分钟，
             # 避免刚好卡在整分钟，例如 10 分钟目标实际看 10:10~13:00。
             base_sec = quota["remaining_sec"] if quota["remaining_sec"] > 0 else (
                 quota["target_sec"] if (manual or target_id) else 0)
+            if dur["quota_mode"] == "calendar" and quota["days"] <= 1:
+                # 只设了 1 天（每天重置）时，剩余时长算到今天结束，
+                # 避免今晚把明天的量提前看完；多天窗口不做这个夹取。
+                left_today = local_midnight(_now()) + 86400 - _now()
+                base_sec = min(base_sec, max(0, left_today))
             plan_sec = quota_watch_plan(base_sec)
             if manual:
                 minute, second = divmod(plan_sec, 60)
@@ -2688,8 +2947,10 @@ async def run_keepalive(db, account: dict, job_id: Optional[int] = None,
                 "IncludeItemTypes": "Movie,Episode",
                 "MediaTypes": "Video",
                 "Limit": str(CONTINUE_HISTORY_LIMIT),
+                # UserDataLastPlayedDate 必须显式要：不写的话不少 Emby 只在
+                # 明确请求时才返回 UserData.LastPlayedDate，合并排序就没依据了。
                 "Fields": "RunTimeTicks,SeriesId,SeriesName,ParentIndexNumber,IndexNumber,"
-                          "Overview,DateCreated,UserData,ProductionYear",
+                          "Overview,DateCreated,UserData,UserDataLastPlayedDate,ProductionYear",
                 "SortBy": "DatePlayed",
                 "SortOrder": "Descending",
                 "EnableUserData": "true",
@@ -2701,15 +2962,20 @@ async def run_keepalive(db, account: dict, job_id: Optional[int] = None,
                     rows = await fetch_user_items(dict(common, Filters=filter_name))
                 except Exception:
                     rows = []
-                for row in rows:
+                for rank, row in enumerate(rows):
                     item_id = str(row.get("Id") or "").strip()
-                    if item_id and item_id not in merged:
-                        merged[item_id] = row
-            history = list(merged.values())
-            # LastPlayedDate 是 UserItemDataDto 的官方字段，比条目根上的 DatePlayed 可靠。
-            history.sort(key=lambda row: (item_watch_state(row)["last_played"],
-                                          _as_int(row.get("DateCreated"))), reverse=True)
-            return history
+                    if not item_id:
+                        continue
+                    stamped = (last_played_stamp(row), -rank, index)
+                    if item_id in merged:
+                        # 两条列表都出现时留更近播放的那条记录。
+                        if stamped[0] and stamped[0] > merged[item_id][0]:
+                            merged[item_id] = (stamped[0], -rank, index, row)
+                        continue
+                    merged[item_id] = (stamped[0], -rank, index, row)
+            entries = sorted(merged.values(), key=lambda e: (e[0], e[1], -e[2]),
+                             reverse=True)
+            return [entry[3] for entry in entries]
 
         def candidate(item: dict, label: str, fresh_start: bool = False) -> dict:
             state = item_watch_state(item)
@@ -2945,6 +3211,9 @@ async def run_keepalive(db, account: dict, job_id: Optional[int] = None,
                         "reason": "not_playable", "play_sec": 0, "bytes": 0, "item": state["item"]}
 
             size_bytes = _as_int(selected.get("size"))
+            # STRM / HLS / M3U 这类来源只有壳或播放列表，拉流量天然偏小，
+            # 后面按类型放宽最低拉流量门槛（判断不出来时保持普通规则）。
+            stream_kind = unusual_source_kind(selected)
             bit_rate = _as_int(selected.get("bitrate"))
             play_sec = target_play_sec(duration_mode, dur, runtime_sec, bit_rate,
                                        cap_total, remaining_sec=budget_sec)
@@ -2980,6 +3249,8 @@ async def run_keepalive(db, account: dict, job_id: Optional[int] = None,
                     end_ticks = cap_ticks
                     play_sec = max(1, int((end_ticks - start_ticks) / 10000000))
                 ended = end_ticks >= cap_ticks - 1000000
+            episode_cap_sec = max(30, int(runtime_sec * 0.97)) if runtime_sec > 0 else 0
+            plan_ended = bool(runtime_ticks) and episode_cap_sec > 0 and play_sec >= episode_cap_sec
             plan, plan_meta = build_plan(start_ticks, end_ticks, play_sec,
                                          weak_net=bool(options["weak_net"]),
                                          seek=bool(options["seek"]))
@@ -3145,12 +3416,22 @@ async def run_keepalive(db, account: dict, job_id: Optional[int] = None,
                     state["bytes"] = live_stream.bytes
 
                 disconnect = _disconnect_stream
-            step("本次观看结束", hb_ok > 0,
-                 "已看 %ss（心跳 %d/%d，丢拍 %d）%s" % (
-                     play_sec, hb_ok, max(0, watched_steps - hb_skipped), hb_skipped,
+            stream_bytes = _as_int(state["bytes"])
+            min_stream = minimum_stream_bytes(play_sec, stream_rate,
+                                              size_bytes, _as_int(state.get("cap")))
+            stream_ok = stream_threshold_ok(stream_bytes, min_stream, stream_kind)
+            if stream_kind:
+                stream_note = "，%s 来源不按 %.2fMB 门槛判断" % (
+                    stream_kind.upper(), min_stream / 1048576.0)
+            else:
+                stream_note = "，最低要求 %.2fMB" % (min_stream / 1048576.0)
+            heartbeat_detail = "心跳 %d 成功 / %d 失败，丢拍 %d" % (
+                hb_ok, hb_fail, hb_skipped)
+            step("本次观看结束", hb_ok > 0 and stream_ok,
+                 "已看 %ss（%s；拉流 %.2fMB%s）%s" % (
+                     play_sec, heartbeat_detail, stream_bytes / 1048576.0,
+                     stream_note,
                      "，中途被取消" if cancelled else ""))
-            state["task_watched_before"] = _as_int(state.get("task_watched_before")) \
-                + min(play_sec, watched_steps * HEARTBEAT_SEC)
 
             # 8) 停止 + 结尾操作（取消/异常也走这里；清理/标记/保留由任务配置决定）
             await _stop(client, base, headers, token, state, user_id, profile,
@@ -3160,11 +3441,28 @@ async def run_keepalive(db, account: dict, job_id: Optional[int] = None,
                 return {"ok": False, "msg": "任务已被取消（会话已收尾）", "reason": "cancelled",
                         "play_sec": 0, "bytes": state["bytes"], "item": state["item"]}
             if hb_ok == 0:
-                return {"ok": False, "msg": "播放心跳全部失败，观看记录未建立", "reason": "session_failed",
-                        "play_sec": 0, "bytes": state["bytes"], "item": state["item"]}
+                return {"ok": False,
+                        "msg": "播放心跳全部失败，观看记录未建立（%s；拉流 %.2fMB）" % (
+                            heartbeat_detail, stream_bytes / 1048576.0),
+                        "reason": "session_failed",
+                        "play_sec": 0, "bytes": stream_bytes, "item": state["item"]}
+            if not stream_ok:
+                if stream_bytes <= 0:
+                    reason, msg = "no_data", "心跳成功但未收到任何媒体数据"
+                else:
+                    reason, msg = "stream_short", "拉流不足，低于本次观看的最低要求"
+                return {"ok": False,
+                        "msg": "%s（已读 %.2fMB / 最低 %.2fMB；%s）" % (
+                            msg, stream_bytes / 1048576.0, min_stream / 1048576.0,
+                            heartbeat_detail),
+                        "reason": reason, "play_sec": 0, "bytes": stream_bytes,
+                        "item": state["item"]}
+            state["task_watched_before"] = _as_int(state.get("task_watched_before")) \
+                + min(play_sec, watched_steps * HEARTBEAT_SEC)
             return {"ok": True, "msg": "已看 %ss" % play_sec, "reason": "",
-                    "play_sec": play_sec, "bytes": state["bytes"], "item": state["item"],
-                    "ended": bool(ended), "selection": chosen}
+                    "play_sec": play_sec, "bytes": stream_bytes, "item": state["item"],
+                    "ended": bool(ended), "plan_ended": bool(plan_ended),
+                    "selection": chosen}
 
         # 9) 按模式串起来：quota / 继续观看 / 指定剧集不够时长就继续下一集，
         #    其余模式保持原逻辑只播一部。
@@ -3226,7 +3524,12 @@ async def run_keepalive(db, account: dict, job_id: Optional[int] = None,
                 state["series_finished"] = True
                 state["series_finished_name"] = str(
                     account.get("watch_series_name") or one.get("item") or "")[:160]
-            if not one.get("ended"):
+            episode_ended = bool(one.get("ended"))
+            if not episode_ended and watch_mode == "continue" and duration_mode == "quota":
+                # target_play_sec() 按整秒截断单集片长上限，与原始 cap_ticks 的小数位最多差 1 秒；
+                # 累计时长 + 继续观看按单集计划口径判断接播，原始 cap_ticks 仍用于播放位置和断点。
+                episode_ended = bool(one.get("plan_ended"))
+            if not episode_ended:
                 break
             if duration_mode != "quota" and state.get("task_target_sec") and \
                     total_play + 10 >= int(state["task_target_sec"]):
@@ -4264,7 +4567,10 @@ async def _playback_info(client, base: str, headers: dict, token: str, user_id: 
                         "audio_stream_index": _as_int(audio_index, -1),
                         "subtitle_stream_index": _as_int(subtitle_index, -1),
                         "supports_direct_play": bool(raw.get("SupportsDirectPlay")),
-                        "supports_direct_stream": bool(raw.get("SupportsDirectStream"))})
+                        "supports_direct_stream": bool(raw.get("SupportsDirectStream")),
+                        "path": str(raw.get("Path") or ""),
+                        "protocol": str(raw.get("Protocol") or ""),
+                        "is_infinite_stream": bool(raw.get("IsInfiniteStream"))})
     source = sources[0] if sources else {}
     result = {"play_session_id": str(data.get("PlaySessionId") or ""),
               "sources": sources}
