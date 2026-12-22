@@ -704,9 +704,9 @@ def chat_hard_decision(**kwargs):
     return chat_evolution.hard_decision(**kwargs)
 
 
-def chat_style_distill_prompt(samples, previous=""):
+def chat_style_distill_prompt(samples, previous="", contexts=None):
     from . import chat_evolution
-    return chat_evolution.style_distill_prompt(samples, previous)
+    return chat_evolution.style_distill_prompt(samples, previous, contexts=contexts)
 
 
 def chat_parse_style_profile(text, **kwargs):
@@ -734,6 +734,11 @@ def chat_owner_archive_samples(db, limit=1000):
     return chat_evolution.owner_archive_samples(db, limit=limit)
 
 
+def chat_owner_archive_records(db, limit=1000):
+    from . import chat_evolution
+    return chat_evolution.owner_archive_records(db, limit=limit)
+
+
 def chat_count_mimic_samples(db):
     from . import chat_evolution
     return chat_evolution.count_mimic_samples(db)
@@ -752,6 +757,11 @@ def chat_mimic_pending_count(db, tg_id="owner"):
 def chat_get_mimic_samples(db, after_id=0, limit=1000, newest_first=False):
     from . import chat_evolution
     return chat_evolution.get_mimic_samples(db, after_id=after_id, limit=limit, newest_first=newest_first)
+
+
+def chat_get_mimic_sample_records(db, after_id=0, limit=1000, newest_first=False):
+    from . import chat_evolution
+    return chat_evolution.get_mimic_sample_records(db, after_id=after_id, limit=limit, newest_first=newest_first)
 
 
 def chat_mark_mimic_auto(db, tg_id="owner", cursor=0, error=""):
