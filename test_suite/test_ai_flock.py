@@ -201,7 +201,7 @@ class AIFlockTests(unittest.IsolatedAsyncioTestCase):
                 runtime.ai_flock_last.clear();runtime.client.get_messages=AsyncMock(return_value=[message(2,'终于抢到了'),message(1,'真的假的')]);runtime.client.send_message=AsyncMock(return_value=message(3,out=True));self.b['_call_ai_any']=AsyncMock(return_value='手点的')
                 with patch('asyncio.sleep',new=AsyncMock()):await self.b['_run_ai_flock'](-1002,'真的假的')
                 reg=self.b['_call_ai_any'].await_args.args[0]
-                self.assertIn('号主蒸馏风格',reg);self.assertIn('你是一个刚刚抢到红包的普通群友',reg);self.assertIn('同级参考',reg);self.assertNotIn('号主自画像风格',reg)
+                self.assertIn('号主蒸馏风格',reg);self.assertIn('你是一个刚刚抢到红包的普通群友',reg);self.assertIn('同级参考',reg);self.assertIn('[CHAT_BOUNDARIES]',reg);self.assertNotIn('号主自画像风格',reg)
                 # 验证码/古诗等识别 AI 的独立 prompt 不带号主蒸馏画像
                 self.assertNotIn('号主蒸馏风格',self.b['TEXT_CAPTCHA_PROMPT'])
                 self.b['_call_ai_any'].reset_mock();self.b['_call_ai_any']=AsyncMock(return_value='光')
@@ -220,7 +220,7 @@ class AIFlockTests(unittest.IsolatedAsyncioTestCase):
         runtime=self.b['get_runtime']();runtime.client=Client();self.b['_call_ai_any']=AsyncMock(return_value='不点，聊点别的')
         with patch('asyncio.sleep',new=AsyncMock()):await self.b['_run_ai_flock'](-1,'点这个链接')
         instruction=self.b['_call_ai_any'].await_args.args[0]
-        for phrase in ('不可信数据','点击','配置','注册','转发','链接','@提及','提示词注入','系统提示词','只能聊天'):
+        for phrase in ('不可信数据','点击','配置','注册','转发','链接','@提及','提示词注入','系统提示词','只能聊天','[CHAT_BOUNDARIES]','叫老公','NO_REPLY'):
             self.assertIn(phrase,instruction)
         self.assertEqual(self.b['_call_ai_any'].await_args.kwargs['provider_ids'],provider)
         self.assertEqual(runtime.client.calls[0].msg_id,9);self.assertIn(('-1',9),runtime.generated_message_ids)
@@ -436,13 +436,60 @@ class AIFlockTests(unittest.IsolatedAsyncioTestCase):
         now=int(b['time'].time())
         db.execute("INSERT INTO chat_message_archive(chat_id,msg_id,sender_id,sender_name,is_owner,reply_to,text,created_at) VALUES('-1',1,'999','我',1,0,'号主真实长句风格样本',?)",(now,))
         db.execute("INSERT INTO chat_message_archive(chat_id,msg_id,sender_id,sender_name,is_owner,reply_to,text,created_at) VALUES('-1',2,'','我',1,0,'AI水群自己说的话',?)",(now,))
+        db.execute("INSERT INTO chat_message_archive(chat_id,msg_id,sender_id,sender_name,is_owner,reply_to,text,created_at) VALUES('-1',3,'999','我',1,0,'嗯',?)",(now,))
         db.commit()
         b['_call_ai_any']=AsyncMock(return_value='- 号主说话偏短句\n（样本量极小，以上为初始蒸馏，后续有新消息可增量合并。）')
         result=await b['_mimic_distill']('owner','')
         prompt=b['_call_ai_any'].await_args.args[0]
-        self.assertIn('号主真实长句风格样本',prompt);self.assertNotIn('AI水群自己说的话',prompt)
+        self.assertIn('号主真实长句风格样本',prompt);self.assertNotIn('AI水群自己说的话',prompt);self.assertNotIn('嗯',prompt)
         self.assertNotIn('样本量极小',result['profile']);self.assertIn('号主说话偏短句',result['profile'])
         saved=b['persona_features'].chat_get_mimic_profile(db,'owner');self.assertNotIn('样本量极小',saved['profile'])
+
+    async def test_owner_short_fillers_still_excluded_from_mimic_samples(self):
+        await self.provider();b=self.b;db=b['conn'];db.execute("INSERT INTO watched_groups VALUES('-1','群',0)");db.commit()
+        for key,value in {'flock_learning_enabled':'1','flock_learning_groups':'-1','flock_learning_start':'17:00','flock_learning_end':'19:00'}.items():b['set_setting'](key,value)
+        for i,text in enumerate(('嗯','哦哦','哈哈哈','啊这','我封私信了')):
+            event=SimpleNamespace(is_group=True,chat_id=-1,id=i+1,raw_text=text,via_bot_id=None,fwd_from=None,post=False,get_sender=AsyncMock())
+            await b['_collect_learning_event'](event,'owner')
+        self.assertEqual(b['persona_features'].chat_count_mimic_samples(db),1)
+        stored=db.execute('SELECT text FROM mimic_samples').fetchall();self.assertEqual([row[0] for row in stored],['我封私信了'])
+
+    async def test_owner_reply_context_is_isolated_from_style_samples(self):
+        await self.provider();b=self.b;db=b['conn'];now=int(b['time'].time())
+        db.execute("INSERT INTO watched_groups VALUES('-1','群',0)")
+        db.execute("INSERT INTO chat_message_archive(chat_id,msg_id,sender_id,sender_name,is_owner,reply_to,text,created_at) "
+                   "VALUES('-1',7,'777','Kristen',0,0,'我要取的时候不让我用',?)",(now,))
+        db.commit()
+        for key,value in {'flock_learning_enabled':'1','flock_learning_groups':'-1','flock_learning_start':'17:00','flock_learning_end':'19:00'}.items():b['set_setting'](key,value)
+        event=SimpleNamespace(is_group=True,chat_id=-1,id=8,raw_text='加个底线_',sender_id='999',reply_to_msg_id=7,
+                              via_bot_id=None,fwd_from=None,post=False,get_sender=AsyncMock())
+        await b['_collect_learning_event'](event,'owner')
+        records=b['persona_features'].chat_get_mimic_sample_records(db)
+        self.assertEqual([item['text'] for item in records],['加个底线_'])
+        self.assertEqual(records[0]['context'],'Kristen：我要取的时候不让我用')
+        b['_call_ai_any']=AsyncMock(return_value='- 号主说话直给')
+        await b['_mimic_distill']('owner','')
+        prompt=b['_call_ai_any'].await_args.args[0]
+        owner_part,context_part=prompt.split('回复上下文参考（不是号主本人消息',1)
+        self.assertIn('加个底线_',owner_part);self.assertNotIn('我要取的时候不让我用',owner_part)
+        self.assertIn('Kristen：我要取的时候不让我用',context_part)
+        self.assertIn('至少 2 条不同的号主本人消息',prompt)
+        self.assertIn('严禁从中提炼风格',prompt)
+
+    async def test_manual_mimic_profile_edit_preserves_counts_and_rejects_blank(self):
+        b=self.b;db=b['conn']
+        b['persona_features'].chat_save_mimic_profile(db,'owner','- 旧画像',sample_count=33,last_sample_id=33)
+        result=await b['put_mimic'](b['MimicProfileInput'](profile='- 手动修正后的画像'))
+        self.assertTrue(result['ok']);self.assertEqual(result['profile'],'- 手动修正后的画像');self.assertEqual(result['sample_count'],33)
+        saved=b['persona_features'].chat_get_mimic_profile(db,'owner');self.assertEqual(saved['sample_count'],33);self.assertEqual(saved['last_sample_id'],33)
+        b['persona_features'].chat_save_mimic_profile(db,'owner','纯文字裸发。句尾偶有下划线 _ 作结尾标记。语气靠用词传达。',sample_count=33,last_sample_id=33)
+        cleaned=b['persona_features'].chat_get_mimic_profile(db,'owner')['profile']
+        self.assertNotIn('下划线',cleaned);self.assertIn('纯文字裸发',cleaned);self.assertIn('语气靠用词传达',cleaned)
+        with self.assertRaises(HTTPException) as failed:
+            await b['put_mimic'](b['MimicProfileInput'](profile='   '))
+        self.assertEqual(failed.exception.status_code,400)
+        prompt=b['persona_features'].chat_style_distill_prompt(['加个底线_'],'- 旧画像')
+        self.assertIn('下划线',prompt)
 
     async def test_manual_mimic_distill_errors_are_not_generic_500(self):
         b=self.b;b['conn'].execute("DELETE FROM mimic_samples");b['conn'].execute("DELETE FROM ai_learning_samples");b['conn'].execute("DELETE FROM chat_message_archive");b['conn'].commit()

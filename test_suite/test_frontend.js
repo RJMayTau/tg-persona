@@ -572,6 +572,35 @@ async function test(name,fn){
     await run("saveAuto('redpacket')");
     assert.strictEqual(request[0],'/api/autos');const body=JSON.parse(request[1].body);
     assert.strictEqual(body.type,'redpacket');assert.strictEqual(body.name,'红包1');assert.strictEqual(body.cooldown,6);
+    assert.strictEqual(body.keep_window,0);assert.strictEqual(body.win_start,'08:00');assert.strictEqual(body.win_end,'23:00');
+  });
+  await test('抢红包时间段可开启保存并校验倒置与相同时间',async()=>{
+    run("globalThis.getAutoGroups=()=>'';openAutoForm('redpacket')");
+    element('#rpName').value='定时红包';element('#rpTimeOn').checked=true;
+    element('#rpWinStart').value='08:00';element('#rpWinEnd').value='23:00';
+    let request;context.api=async(p,o)=>{if(p==='/api/autos'&&o.method==='POST'){request=[p,o];return {id:8}}return {autos:[]}};
+    await run("saveAuto('redpacket')");
+    let body=JSON.parse(request[1].body);
+    assert.strictEqual(body.keep_window,1);assert.strictEqual(body.win_start,'08:00');assert.strictEqual(body.win_end,'23:00');
+    element('#rpName').value='定时红包';element('#rpTimeOn').checked=true;element('#rpWinStart').value='09:00';element('#rpWinEnd').value='09:00';
+    let sent=0;context.api=async()=>{sent++;return {}};await run("saveAuto('redpacket')");assert.strictEqual(sent,0);
+    element('#rpName').value='定时红包';element('#rpTimeOn').checked=true;element('#rpWinStart').value='22:00';element('#rpWinEnd').value='02:00';
+    context.api=async(p,o)=>{if(p==='/api/autos'&&o.method==='POST'){request=[p,o];return {id:8}}return {autos:[]}};
+    await run("saveAuto('redpacket')");body=JSON.parse(request[1].body);
+    assert.strictEqual(body.win_start,'22:00');assert.strictEqual(body.win_end,'02:00');
+  });
+  await test('抢红包回填时间段并显示摘要与取消恢复',async()=>{
+    run('globalThis.setAutoGroups=()=>{};globalThis.getAutoGroups=()=>"";globalThis.toggleRedpacketTime=()=>{};globalThis.toggleRedpacketReply=()=>{};globalThis.toggleRedpacketFlock=()=>{}');
+    context.redpacketInput={id:9,type:'redpacket',name:'红包',groups:'',cooldown:5,keep_window:1,win_start:'22:00',win_end:'02:00',enabled:1};
+    run('autos=[redpacketInput];editAutoItem(9)');
+    assert.strictEqual(element('#rpTimeOn').checked,true);
+    assert.strictEqual(element('#rpWinStart').value,'22:00');assert.strictEqual(element('#rpWinEnd').value,'02:00');
+    assert(run('autoDesc(redpacketInput)').includes('时间段 22:00–02:00'));
+    context.redpacketInput.keep_window=0;
+    assert(run('autoDesc(redpacketInput)').includes('24 小时运行'));
+    run("cancelAutoEdit('redpacket')");
+    assert.strictEqual(element('#rpTimeOn').checked,false);
+    assert.strictEqual(element('#rpWinStart').value,'08:00');assert.strictEqual(element('#rpWinEnd').value,'23:00');
   });
   await test('新增及取消编辑恢复 1.6 秒和 2 秒默认值',async()=>{
     editSignin({command_delay:0,button_delay:0});run("closeAutoForm('signin');openAutoForm('signin')");
@@ -2430,6 +2459,9 @@ async function test(name,fn){
     assert(html.includes('id="dashNextMore"')&&js.includes('dashNextExpanded?upcoming:upcoming.slice(0,5)'),'总览接下来默认只显示五条');
     assert(html.includes("'/api/logs?n=30")&&html.includes('n=30&kind='),'日志首屏改为三十条');
     assert(html.includes('id="kaSchedMore"')&&js.includes('kaSchedLimit=20')&&js.includes('function loadMoreKaSchedule()'),'保活排期首屏二十条并可加载更多');
+    assert(js.includes('data-ka-probe="${a.id}"')&&js.includes('function probeKaStream('),'保活中心排期卡要有探测推流按钮');
+    assert(js.includes("'/probe-stream'")&&js.includes('function kaProbeHtml(')&&js.includes('不计入保号排期'),'探测推流要接只读接口并说明不影响排期');
+    assert(js.includes('kaProbeBusy.has(key)')&&js.includes('kaProbeBusy.add(key)'),'探测推流要进行并发去重并显示忙碌状态');
     ex('kaSchedLimit=20;loadMoreKaSchedule()');assert.strictEqual(ex('kaSchedLimit'),40);
     assert(html.includes('#tab-autos.m-auto-sub #mAutoSub .mauto-detail-head{margin-top:18px}'),'自动化分类返回行要增加上留白');
   });
@@ -4208,6 +4240,26 @@ async function test(name,fn){
     assert.strictEqual((html.match(/\.sort\(kaScheduleOrder\)/g)||[]).length,2,'刷新和渲染两处都要按同一顺序');
     assert(ex("kaScheduleOrder({id:2,next_run_at:'2000'},{id:1,next_run_at:'1000'})")>0,'后面的时间必须排在更远的位置');
     assert(ex("kaScheduleOrder({id:2,next_run_at:1000},{id:1,next_run_at:2000})")<0,'更近的时间必须排在前面');
+  });
+  await test('保活中心探测推流走只读接口并防重复',async()=>{
+    const oldApi=app.api,oldRender=app.renderKaLists,oldToast=app.toast;
+    try{
+      ex("kaProbeBusy=new Set();kaProbeResults={};__toasts=[];toast=(...a)=>__toasts.push(a);renderKaLists=()=>{}");
+      const requests=[];let finish;
+      app.api=(p,o)=>{requests.push([p,JSON.parse((o&&o.body)||'{}')]);return new Promise(r=>{finish=r})};
+      const first=ex('probeKaStream(5)'),second=ex('probeKaStream(5)');
+      assert.strictEqual(requests.length,1,'同一账号探测中重复点击不得再发请求');
+      assert.deepStrictEqual(requests[0],['/api/emby/accounts/5/probe-stream',{}]);
+      finish({ok:true,server_domain:'emby.example.com',push_domains:['push.example.com'],independent:true});
+      await first;await second;
+      assert.strictEqual(ex('kaProbeBusy.has("5")'),false,'完成后要恢复按钮状态');
+      const okHtml=ex('kaProbeHtml(5)');
+      assert(okHtml.includes('push.example.com')&&okHtml.includes('emby.example.com'),'成功结果要显示推流域名和服务器域名');
+      app.api=async()=>{throw new Error('该账号已有保号任务在排队或执行')};
+      await ex('probeKaStream(5)');
+      const failHtml=ex('kaProbeHtml(5)');
+      assert(failHtml.includes('推流探测失败')&&failHtml.includes('不计入保号排期'),'失败结果要显示原因并说明不影响排期');
+    }finally{app.api=oldApi;app.renderKaLists=oldRender;app.toast=oldToast}
   });
   await test('长任务提交后台 job 并轮询到完成结果',async()=>{
     ex("selectedAccount='bg-job';accountEpoch++");

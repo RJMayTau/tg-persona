@@ -104,7 +104,7 @@ def load_backend():
                         'CF_HARD_TIMEOUT', 'CF_QUEUE_WAIT', 'CF_QUEUE', 'CF_SHOT_RE',
                         '_AUTO_COLS', 'RETRY_BASE', 'GLOBAL_SETTING_KEYS', 'SETTING_KEYS', 'DEFAULTS', '_TZ_FALLBACK', '_failure_context', '_LOG_GROUPS',
                         'SIGNIN_MIN_RUN_BUDGET', 'SCRYPT_MAXMEM',
-                        'AI_IDENTITY_GUARD', '_AI_IDENTITY_QUESTION_RE', '_AI_MODEL_IDENTITY_RE',
+                        'AI_IDENTITY_GUARD', 'AI_FLOCK_CHAT_BOUNDARY', '_AI_FLOCK_TITLE_PROVOKE_RE', '_AI_FLOCK_TITLE_BAD_RE', '_AI_FLOCK_TITLE_SAFE_REPLIES', '_AI_FLOCK_TITLE_RECENT_BY_SCOPE', '_AI_IDENTITY_QUESTION_RE', '_AI_MODEL_IDENTITY_RE',
                         '_AI_MODEL_VERSION_RE', '_AI_SELF_IDENTITY_RE', '_AI_IDENTITY_SAFE_REPLIES', '_AI_IDENTITY_RECENT_BY_SCOPE',
                          'DEFAULT_SIGNIN_IMAGE_PROMPT', 'DEFAULT_MATH_IMAGE_PROMPT', 'DEFAULT_AI_FLOCK_PROMPT', 'DEFAULT_REGISTRATION_AI_FLOCK_PROMPT',
                          '_FLOCK_SKILL_DEFAULTS', 'AI_FLOCK_CONTEXT_MESSAGES', 'AI_FLOCK_MESSAGE_CHARS',
@@ -893,6 +893,20 @@ class BackendBase(unittest.IsolatedAsyncioTestCase):
         return SimpleNamespace(message=msg, raw_text='', id=mid, chat_id=chat, is_group=True, out=False,
                                get_buttons=AsyncMock(return_value=rows),
                                sender=SimpleNamespace(id=9, username='bot', first_name='红包机器人', last_name=''))
+
+    async def test_redpacket_window_skips_outside_and_clicks_inside(self):
+        self.b['_running']['paused'] = False
+        await self.create(type='redpacket', target='', groups='-100560', name='定时红包',
+                          keep_window=1, win_start='08:00', win_end='23:00', cooldown_unlimited=1)
+        self.b['now_local'] = lambda: datetime(2026, 12, 1, 7, 59, tzinfo=timezone.utc)
+        await self.b['on_auto_event'](self._redpacket_event(220, '-100560', '🧧恭喜，你领取到了'))
+        self.assertEqual(self.b['conn'].execute("SELECT COUNT(*) FROM hits WHERE action='redpacket'").fetchone()[0], 0)
+        self.assertEqual(self.b['get_runtime']().auto_last_ts, {})
+        self.b['now_local'] = lambda: datetime(2026, 12, 1, 8, 0, tzinfo=timezone.utc)
+        await self.b['on_auto_event'](self._redpacket_event(221, '-100560', '🧧恭喜，你领取到了'))
+        row = self.b['conn'].execute("SELECT ok FROM hits WHERE action='redpacket'").fetchone()
+        self.assertIsNotNone(row)
+        self.assertEqual(row[0], 1)
 
     async def test_redpacket_foreign_exclusive_popup_never_replies(self):
         self.b['_running']['paused'] = False
