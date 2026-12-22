@@ -1647,7 +1647,8 @@ class WebglSpoofTests(unittest.TestCase):
         self.assertIn('--use-gl=angle', args)
         self.assertIn('--use-angle=swiftshader', args)
         self.assertIn('--enable-unsafe-swiftshader', args)
-        self.assertIn('--use-angle=swiftshader', cf_signin.native_extra_args(profile))
+        # 原生阶段注入不了显卡身份，只加 SwiftShader 参数会暴露 renderer，故原生不加
+        self.assertNotIn('--use-angle=swiftshader', cf_signin.native_extra_args(profile))
 
     def test_unknown_value_falls_back_to_off(self):
         self.assertEqual(cf_signin.webgl_mode('maybe'), 'off')

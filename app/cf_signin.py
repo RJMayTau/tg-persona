@@ -566,7 +566,9 @@ def native_extra_args(profile):
         args.append("--touch-events=enabled")
     if float(profile.get("device_scale_factor") or 1) != 1:
         args.append("--force-device-scale-factor=%g" % float(profile["device_scale_factor"]))
-    args.extend(webgl_args(profile))
+    # 原生阶段无法在页面加载前注入 webgl_spoof_js，只加 SwiftShader 参数会把
+    # renderer 直接暴露成 Google SwiftShader（见 GL_ARGS 注释），比不加更可疑。
+    # WebGL 伪装只在 Playwright 兜底阶段成套生效（参数 + 身份脚本）。
     return args
 
 
@@ -4307,7 +4309,13 @@ async def _run_browser_session(pw, chrome, display, headless, url, target, proxy
     # --proxy-server 带不了账号密码，带认证的 HTTP 节点只能走 Playwright 的代理通道
     if control_mode(target) == "ai":
         log("AI 操控模式：跳过脚本原生 Turnstile 阶段，改由 Playwright + AI 点击")
-    if display and not signed_proxy and has_cf and control_mode(target) != "ai":
+    webgl_on = webgl_mode(profile.get("webgl_spoof")) == "on"
+    if webgl_on and has_cf and control_mode(target) != "ai":
+        # 原生阶段注入不了显卡身份脚本，开了伪装还先跑原生，只会先用暴露
+        # SwiftShader 的指纹在同一出口试一轮、再烧掉原生预算。直走兜底，
+        # 让这一轮成为干净的单变量测试。
+        log("WebGL 伪装已开：原生阶段注入不了显卡身份，跳过原生 Chrome，直走 Playwright 兜底")
+    if display and not signed_proxy and has_cf and control_mode(target) != "ai" and not webgl_on:
         native_deadline = time.monotonic() + CF_NATIVE_TIMEOUT
         _set_phase(state, "原生 Chrome 验证", log)
         log("阶段预算：原生 Chrome 最多 %d 秒" % CF_NATIVE_TIMEOUT)
