@@ -2395,7 +2395,8 @@ async def _click_turnstile(page, log, attempt=0):
         y = box["y"] + box["height"] / 2 + rng.uniform(-3.0, 3.0)
         try:
             await _human_click_at(page, x, y, log, attempt=attempt, source=source)
-            log("%s 找到 Turnstile，按真实位置点了勾选框（x=%.0f y=%.0f）" % (source.upper(), x, y))
+            log("%s 找到 Turnstile，按真实位置点了勾选框（x=%.0f y=%.0f，控件 %.0f×%.0f）"
+                % (source.upper(), x, y, box.get("width", 0), box.get("height", 0)))
             return True
         except Exception as error:  # noqa: BLE001
             log("%s 点勾选框失败：%s" % (source.upper(), type(error).__name__))
@@ -2738,8 +2739,9 @@ async def _wait_confirm_ready(page, target, log, timeout=60, click_after=40, min
     但有的站（Levilde）是反过来的：勾选框已经渲染出来在等点击，验证一过就得
     立刻点签到，拖久了站点就判请求异常。所以控件一旦进入 wait（已渲染、等点击）
     状态，静置 10 秒就点勾，不必等满 click_after；token 一拿到就立刻返回点签到。
-    点勾后至少隔 5 秒才允许再点：token 一般 2–3 秒才出来，1 秒一轮的检测会
-    在 token 到来之前又点一次，二次点击会重新触发验证、让页面拿到的 token 对不上。
+    点勾后至少隔 15 秒才允许再点：token 顺利时 2–3 秒就出来、轮询会立刻
+    返回；但机房出口下挑战常要转十几秒，5 秒就再点会把正在验证的控件重置。
+    三次都点完再等 20 秒仍无 token 就提前结束本轮，不把阶段预算空等完。
     """
     clicks = 0
     attempts = 0
@@ -2795,20 +2797,23 @@ async def _wait_confirm_ready(page, target, log, timeout=60, click_after=40, min
             cf_diag.token(diag, len(token), bool(await _clearance_value(page)))
             return True
         now = time.monotonic()
+        if attempts >= 3 and last_click and (now - last_click) >= 20:
+            log("三次点击后等了 20 秒仍没有 token，提前结束本轮验证")
+            return False
         # 官方 next_click 管点击节奏；但勾选框已经渲染等了 10 秒时，第一次
-        # 点击不必等满 click_after（Levilde 验证后拖久会判请求异常）。之后仍
-        # 按 next_click 重试，且至少隔 5 秒，避免 token 出来前二次点击。
-        if attempts < 3 and (now - last_click) >= 5 and (
+        # 点击不必等满 click_after（Levilde 验证后拖久会判请求异常）。之后
+        # 至少隔 15 秒再点，给挑战留足验证时间，不重置正在转的控件。
+        if attempts < 3 and (now - last_click) >= 15 and (
                 now >= next_click
                 or (attempts == 0 and wait_since is not None
                     and (now - wait_since) >= 10)):
             attempts += 1
-            last_click = now
             log("准备点人机验证勾选框（第 %d 次）" % attempts)
             if await _click_turnstile(page, log, attempt=attempts):
                 clicks += 1
+                last_click = now
                 log("人机验证点击次数：%d" % clicks)
-                next_click = time.monotonic() + random.uniform(3.4, 6.2)
+                next_click = time.monotonic() + random.uniform(13.0, 17.0)
             else:
                 log("第 %d 次没点到勾选框，继续等" % attempts)
                 next_click = time.monotonic() + 2.0
