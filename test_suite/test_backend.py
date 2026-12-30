@@ -103,7 +103,7 @@ def load_backend():
                         'CF_RETRY_GAP', 'CF_MAX_TRIES', 'CF_PREPARE_TIMEOUT', 'CF_RUN_TIMEOUT',
                         'CF_HARD_TIMEOUT', 'CF_QUEUE_WAIT', 'CF_QUEUE', 'CF_SHOT_RE',
                         '_AUTO_COLS', 'RETRY_BASE', 'GLOBAL_SETTING_KEYS', 'SETTING_KEYS', 'DEFAULTS', '_TZ_FALLBACK', '_failure_context', '_LOG_GROUPS',
-                        'SIGNIN_MIN_RUN_BUDGET', 'SCRYPT_MAXMEM',
+                        'SIGNIN_MIN_RUN_BUDGET', 'SIGNIN_SKIP_DAY_DEFAULT_MIN', 'SIGNIN_SKIP_DAY_DEFAULT_MAX', 'SCRYPT_MAXMEM',
                         'AI_IDENTITY_GUARD', 'AI_FLOCK_CHAT_BOUNDARY', '_AI_FLOCK_TITLE_PROVOKE_RE', '_AI_FLOCK_TITLE_BAD_RE', '_AI_FLOCK_TITLE_SAFE_REPLIES', '_AI_FLOCK_TITLE_RECENT_BY_SCOPE', '_AI_IDENTITY_QUESTION_RE', '_AI_MODEL_IDENTITY_RE',
                         '_AI_MODEL_VERSION_RE', '_AI_SELF_IDENTITY_RE', '_AI_IDENTITY_SAFE_REPLIES', '_AI_IDENTITY_RECENT_BY_SCOPE',
                          'DEFAULT_SIGNIN_IMAGE_PROMPT', 'DEFAULT_MATH_IMAGE_PROMPT', 'DEFAULT_AI_FLOCK_PROMPT', 'DEFAULT_REGISTRATION_AI_FLOCK_PROMPT',
@@ -297,6 +297,21 @@ class BackendBase(unittest.IsolatedAsyncioTestCase):
         self.advance(self.b['SESSION_TTL'])
         self.assertFalse(self.b['session_ok'](token))
         self.assertEqual(self.b['conn'].execute('SELECT COUNT(*) FROM panel_sessions').fetchone()[0], 0)
+
+    async def test_miniapp_failure_push_requires_both_switches(self):
+        values = {'notify_on_fail': '1', 'notify_miniapp_fail': '1'}
+        self.b['get_setting'] = lambda key, default=None: values.get(key, default)
+        notify = Mock()
+        self.b['notify_event'] = notify
+        self.assertTrue(self.b['_notify_miniapp_failure']('示例站', '签到超时'))
+        notify.assert_called_once_with('fail', 'MiniApp 签到 · 示例站', '签到超时')
+        values['notify_on_fail'] = '0'
+        notify.reset_mock()
+        self.assertFalse(self.b['_notify_miniapp_failure']('示例站', '签到超时'))
+        notify.assert_not_called()
+        values.update(notify_on_fail='1', notify_miniapp_fail='0')
+        self.assertFalse(self.b['_notify_miniapp_failure']('示例站', '签到超时'))
+        notify.assert_not_called()
 
     async def test_sessions_reject_null_and_future(self):
         db = self.b['conn']

@@ -38,13 +38,15 @@ class FakeEmby:
                  items=None, search_items=None, series_items=None,
                  media_sources=None, fail_sources=None, fail_items=None,
                  history_items=None, content_bytes=12 * 1024 * 1024,
-                 stream_redirect_to=""):
+                 stream_redirect_to="", playing_status=204, progress_status=204):
         self.requests = []
         self.request_urls = []
         self.stream_redirect_to = stream_redirect_to
         self.request_headers = []
         self.bodies = []
         self.stream_status = stream_status
+        self.playing_status = playing_status
+        self.progress_status = progress_status
         self.login_ok = login_ok
         self.cached_token_valid = cached_token_valid
         self.play_session = play_session
@@ -150,9 +152,10 @@ class FakeEmby:
             return httpx.Response(206, content=self.content,
                                   headers={"Content-Range": "bytes 0-1/999"})
         if path == "/emby/Sessions/Playing":
-            return httpx.Response(204)
+            return httpx.Response(self.playing_status)
         if path == "/emby/Sessions/Playing/Progress":
-            return httpx.Response(204)
+            return httpx.Response(self.progress_status,
+                                  text="heartbeat rejected" if self.progress_status >= 400 else "")
         if path == "/emby/Sessions/Playing/Stopped":
             return httpx.Response(204)
         if path == "/emby/Sessions/Capabilities/Full":
@@ -317,6 +320,489 @@ class ProfileTests(unittest.TestCase):
         merged = ka.get_config(db)["default_profile"]
         self.assertEqual((merged["version"], merged["ua"]), ("6.4.1", "SenPlayer/6.4.1"))
         self.assertEqual(merged["device_id"], "keep-device-2")
+
+
+class AppStoreVersionTests(unittest.TestCase):
+    def _versions(self):
+        return {
+            "6443975850": "6.4.1",
+            "6747369377": "10.0.24",
+            "6801583759": "1.2",
+            "6502967807": "1.0.18",
+        }
+
+    def _fetcher(self, versions, calls=None, errors=None):
+        async def fetch(app_id):
+            if calls is not None:
+                calls.append(app_id)
+            if errors and app_id in errors:
+                raise RuntimeError(errors[app_id])
+            return versions[app_id]
+        return fetch
+
+    def test_ua_formatters_only_change_version(self):
+        cases = {
+            "senplayer": ("6.4.2", "SenPlayer/6.4.2"),
+            "eplayerx": ("10.0.25", "EPlayerX/10.0.25 (iPhone;iOS 27.3; Apple)"),
+            "rex": ("1.3", "Rex-Standard/1.3"),
+            "lenna": ("1.0.19", "Lenna/1.0.19"),
+        }
+        for key, (version, expected) in cases.items():
+            self.assertEqual(ka.builtin_ua_for_version(key, version, "fallback"), expected)
+        self.assertEqual(ka.builtin_ua_for_version("forward", "2.0", "Forward-Standard/1.3.18"),
+                         "Forward-Standard/1.3.18")
+
+    def test_parse_app_store_version_matches_track_id(self):
+        payload = {"resultCount": 1, "results": [{"trackId": 6443975850, "version": "6.3.5"}]}
+        self.assertEqual(ka.parse_app_store_version(payload, "6443975850"), "6.3.5")
+        with self.assertRaises(ValueError):
+            ka.parse_app_store_version(payload, "1")
+        with self.assertRaises(ValueError):
+            ka.parse_app_store_version(
+                {"results": [{"trackId": 6443975850, "version": "6.4 beta"}]}, "6443975850")
+
+    def test_refresh_updates_only_newer_and_preserves_ua_format(self):
+        db = make_db()
+        now = 1_800_000_000
+        versions = self._versions()
+        versions.update({
+            "6443975850": "6.3.5",
+            "6747369377": "10.0.25",
+            "6801583759": "1.3",
+            "6502967807": "1.0.17",
+        })
+        out = asyncio.run(ka.refresh_app_store_versions(
+            db, now=now, fetcher=self._fetcher(versions)))
+        results = {item["key"]: item for item in out["results"]}
+        self.assertEqual(results["senplayer"]["status"], "behind")
+        self.assertEqual(results["eplayerx"]["status"], "updated")
+        self.assertEqual(results["rex"]["status"], "updated")
+        self.assertEqual(results["lenna"]["status"], "behind")
+        templates = {item["key"]: item for item in ka.list_templates(db)}
+        self.assertEqual((templates["senplayer"]["version"], templates["senplayer"]["ua"]),
+                         ("6.4.1", "SenPlayer/6.4.1"))
+        self.assertEqual((templates["eplayerx"]["version"], templates["eplayerx"]["ua"]),
+                         ("10.0.25", "EPlayerX/10.0.25 (iPhone;iOS 27.3; Apple)"))
+        self.assertEqual((templates["rex"]["version"], templates["rex"]["ua"]),
+                         ("1.3", "Rex-Standard/1.3"))
+        self.assertEqual((templates["lenna"]["version"], templates["lenna"]["ua"]),
+                         ("1.0.18", "Lenna/1.0.18"))
+        self.assertEqual(templates["eplayerx"]["device_id"], "")
+        self.assertEqual(templates["eplayerx"]["version_check"]["status"], "updated")
+        self.assertEqual(templates["senplayer"]["version_check"]["status"], "behind")
+        self.assertNotIn("version_check", templates["forward"])
+        # 重启后不能把自动升级过的版本退回硬编码基线。
+        ka.init_schema(db)
+        templates = {item["key"]: item for item in ka.list_templates(db)}
+        self.assertEqual(templates["eplayerx"]["version"], "10.0.25")
+        self.assertEqual(templates["rex"]["version"], "1.3")
+        # 商店后来返回更低版本时既不能降级模板，也不能在重启后降回基线。
+        versions["6747369377"] = "10.0.24"
+        asyncio.run(ka.refresh_app_store_versions(
+            db, force=True, now=now + 100, fetcher=self._fetcher(versions)))
+        ka.init_schema(db)
+        templates = {item["key"]: item for item in ka.list_templates(db)}
+        self.assertEqual(templates["eplayerx"]["version"], "10.0.25")
+        self.assertEqual(templates["eplayerx"]["ua"], "EPlayerX/10.0.25 (iPhone;iOS 27.3; Apple)")
+
+    def test_refresh_cadence_failure_retry_and_force(self):
+        db = make_db()
+        now = 1_800_000_000
+        versions = self._versions()
+        calls = []
+        asyncio.run(ka.refresh_app_store_versions(
+            db, now=now, fetcher=self._fetcher(versions, calls)))
+        self.assertEqual(len(calls), 4)
+        calls.clear()
+        asyncio.run(ka.refresh_app_store_versions(
+            db, now=now + 14 * 86400, fetcher=self._fetcher(versions, calls)))
+        self.assertEqual(calls, [])
+        asyncio.run(ka.refresh_app_store_versions(
+            db, now=now + 15 * 86400, fetcher=self._fetcher(versions, calls)))
+        self.assertEqual(len(calls), 4)
+        calls.clear()
+        rex_id = ka.APP_STORE_IOS_IDS["rex"]
+        asyncio.run(ka.refresh_app_store_versions(
+            db, now=now + 30 * 86400,
+            fetcher=self._fetcher(versions, calls, {rex_id: "App Store 超时"})))
+        self.assertEqual(len(calls), 4)
+        rex = {item["key"]: item for item in ka.list_templates(db)}["rex"]
+        self.assertEqual(rex["version"], "1.2")
+        self.assertEqual(rex["version_check"]["status"], "error")
+        self.assertIn("App Store 超时", rex["version_check"]["error"])
+        self.assertEqual(rex["version_check"]["success_at"], now + 15 * 86400)
+        calls.clear()
+        asyncio.run(ka.refresh_app_store_versions(
+            db, now=now + 30 * 86400 + 3600, fetcher=self._fetcher(versions, calls)))
+        self.assertEqual(calls, [])
+        asyncio.run(ka.refresh_app_store_versions(
+            db, now=now + 30 * 86400 + 6 * 3600, fetcher=self._fetcher(versions, calls)))
+        self.assertEqual(calls, [rex_id])
+        self.assertEqual({item["key"]: item for item in ka.list_templates(db)}["rex"]
+                         ["version_check"]["status"], "latest")
+        calls.clear()
+        asyncio.run(ka.refresh_app_store_versions(
+            db, force=True, now=now + 30 * 86400 + 6 * 3600 + 1,
+            fetcher=self._fetcher(versions, calls)))
+        self.assertEqual(len(calls), 4)
+
+    def test_refresh_rethrows_cancellation_inside_exception_group(self):
+        async def scenario():
+            db = make_db()
+            started = asyncio.Event()
+
+            async def fetch(_app_id):
+                started.set()
+                try:
+                    await asyncio.sleep(5)
+                except asyncio.CancelledError:
+                    # 模拟 httpx/anyio 把取消后的失败包成 ExceptionGroup。
+                    raise ExceptionGroup(
+                        "unhandled errors in a TaskGroup", [AssertionError("NO NETWORK")])
+
+            task = asyncio.create_task(
+                ka.refresh_app_store_versions(db, force=True, fetcher=fetch))
+            await started.wait()
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            return db
+
+        db = asyncio.run(scenario())
+        self.assertTrue(all(item["checked_at"] == 0
+                            for item in ka.version_check_summary(db)["items"]))
+
+
+
+class GooglePlayVersionTests(unittest.TestCase):
+    def _fetcher(self, versions, calls=None, errors=None):
+        async def fetch(package_id):
+            if calls is not None:
+                calls.append(package_id)
+            if errors and package_id in errors:
+                raise RuntimeError(errors[package_id])
+            return versions[package_id]
+        return fetch
+
+    def test_android_ua_formatters_only_change_version(self):
+        self.assertEqual(
+            ka.builtin_ua_for_version("hills", "1.13.0", "Hills/1.11.0 (android; 17)"),
+            "Hills/1.13.0 (android; 17)")
+        self.assertEqual(
+            ka.builtin_ua_for_version("yamby", "2.0.5.5", "Yamby/2.1.0.11(Android)"),
+            "Yamby/2.0.5.5(Android)")
+        self.assertEqual(
+            ka.builtin_ua_for_version("capyplayer", "1.2.1", "CapyPlayer/1.1.8"),
+            "CapyPlayer/1.2.1")
+
+    def test_parse_google_play_version_from_meta_or_sdk_payload(self):
+        meta_html = ('<html><meta itemprop="softwareVersion" content="1.2.1">'
+                     '<span>com.feifeiduck.capyplayer</span></html>')
+        self.assertEqual(ka.parse_google_play_version(meta_html, "com.feifeiduck.capyplayer"),
+                         "1.2.1")
+        sdk_html = ('<html>com.mountains.hills<script>AF_initDataCallback([null,'
+                    '[[["1.13.0"]],[[[45]]],["com.mountains.hills"]]])</script></html>')
+        self.assertEqual(ka.parse_google_play_version(sdk_html, "com.mountains.hills"), "1.13.0")
+        with self.assertRaises(ValueError):
+            ka.parse_google_play_version("", "com.mountains.hills")
+        with self.assertRaises(ValueError):
+            ka.parse_google_play_version(sdk_html, "com.hush.yamby")
+        with self.assertRaises(ValueError):
+            ka.parse_google_play_version("<html>没有版本</html>", "com.hush.yamby")
+
+    def test_google_play_refresh_updates_templates_syncs_follow_and_never_downgrades(self):
+        db = make_db()
+        now = 1_800_000_000
+        hills_follow = account_row(db, name="Hills 追新", template_key="hills",
+                                   device="PD2217", device_id="hills-follow-0001")
+        hills_custom = account_row(db, name="Hills 自定义", template_key="hills",
+                                   version_mode="custom", version="1.10.0",
+                                   device="PD2217", device_id="hills-custom-0002")
+        capy_follow = account_row(db, name="Capy 追新", template_key="capyplayer",
+                                  device_id="capy-follow-0003")
+        yamby_follow = account_row(db, name="Yamby 追新", template_key="yamby",
+                                   device_id="yamby-follow-0004")
+        self.assertEqual((hills_follow["version"], hills_follow["ua"]),
+                         ("1.11.0", "Hills/1.11.0 (android; 15)"))
+        self.assertEqual(yamby_follow["ua"], "Yamby/2.1.0.11(Android)")
+        versions = {
+            "com.mountains.hills": "1.13.0",
+            "com.hush.yamby": "2.0.5.5",
+            "com.feifeiduck.capyplayer": "1.2.1",
+        }
+        out = asyncio.run(ka.refresh_google_play_versions(
+            db, force=True, now=now, fetcher=self._fetcher(versions)))
+        results = {item["key"]: item for item in out["results"]}
+        self.assertEqual(results["hills"]["status"], "updated")
+        self.assertEqual(results["capyplayer"]["status"], "updated")
+        self.assertEqual(results["yamby"]["status"], "behind")
+        self.assertTrue(all(item["source"] == "google_play" for item in out["results"]))
+        templates = {item["key"]: item for item in ka.list_templates(db)}
+        self.assertEqual((templates["hills"]["version"], templates["hills"]["ua"]),
+                         ("1.13.0", "Hills/1.13.0 (android; 17)"))
+        self.assertEqual((templates["capyplayer"]["version"], templates["capyplayer"]["ua"]),
+                         ("1.2.1", "CapyPlayer/1.2.1"))
+        self.assertEqual((templates["yamby"]["version"], templates["yamby"]["ua"]),
+                         ("2.1.0.11", "Yamby/2.1.0.11(Android)"))
+        self.assertEqual(templates["hills"]["version_check"]["source"], "google_play")
+        self.assertEqual(templates["hills"]["version_check"]["source_id"], "com.mountains.hills")
+        hills_follow = ka.get_account(db, hills_follow["id"])
+        hills_custom = ka.get_account(db, hills_custom["id"])
+        capy_follow = ka.get_account(db, capy_follow["id"])
+        self.assertEqual((hills_follow["version"], hills_follow["ua"], hills_follow["device_id"]),
+                         ("1.13.0", "Hills/1.13.0 (android; 15)", "hills-follow-0001"))
+        self.assertEqual((hills_custom["version"], hills_custom["ua"], hills_custom["device_id"]),
+                         ("1.10.0", "Hills/1.10.0 (android; 15)", "hills-custom-0002"))
+        self.assertEqual((capy_follow["version"], capy_follow["ua"], capy_follow["device_id"]),
+                         ("1.2.1", "CapyPlayer/1.2.1", "capy-follow-0003"))
+        # 重启不能把自动升级过的安卓模板降回硬编码基线。
+        ka.init_schema(db)
+        templates = {item["key"]: item for item in ka.list_templates(db)}
+        self.assertEqual((templates["hills"]["version"], templates["hills"]["ua"]),
+                         ("1.13.0", "Hills/1.13.0 (android; 17)"))
+        self.assertEqual((templates["capyplayer"]["version"], templates["capyplayer"]["ua"]),
+                         ("1.2.1", "CapyPlayer/1.2.1"))
+        # Yamby 商店以后更高时再更新，保留其无空格 (Android) 格式。
+        versions["com.hush.yamby"] = "2.2.0.0"
+        asyncio.run(ka.refresh_google_play_versions(
+            db, force=True, now=now + 100, fetcher=self._fetcher(versions)))
+        templates = {item["key"]: item for item in ka.list_templates(db)}
+        self.assertEqual((templates["yamby"]["version"], templates["yamby"]["ua"]),
+                         ("2.2.0.0", "Yamby/2.2.0.0(Android)"))
+        yamby_follow = ka.get_account(db, yamby_follow["id"])
+        self.assertEqual((yamby_follow["version"], yamby_follow["ua"], yamby_follow["device_id"]),
+                         ("2.2.0.0", "Yamby/2.2.0.0(Android)", "yamby-follow-0004"))
+        # 商店回退时只记录 behind，不降级模板和追新任务。
+        versions["com.hush.yamby"] = "2.1.0.1"
+        asyncio.run(ka.refresh_google_play_versions(
+            db, force=True, now=now + 200, fetcher=self._fetcher(versions)))
+        self.assertEqual({item["key"]: item for item in ka.list_templates(db)}["yamby"]["version"],
+                         "2.2.0.0")
+
+    def test_google_play_failure_keeps_template_and_records_error(self):
+        db = make_db()
+        now = 1_800_000_000
+        versions = {"com.mountains.hills": "1.13.0", "com.hush.yamby": "2.0.5.5",
+                    "com.feifeiduck.capyplayer": "1.2.1"}
+        asyncio.run(ka.refresh_google_play_versions(
+            db, force=True, now=now,
+            fetcher=self._fetcher(versions, errors={"com.mountains.hills": "Google Play 超时"})))
+        hills = {item["key"]: item for item in ka.list_templates(db)}["hills"]
+        self.assertEqual(hills["version"], "1.11.0")
+        self.assertEqual(hills["version_check"]["status"], "error")
+        self.assertIn("Google Play 超时", hills["version_check"]["error"])
+        summary = ka.version_check_summary(db)
+        self.assertEqual(len(summary["items"]), 7)
+        android = {item["key"]: item for item in summary["items"]}
+        self.assertEqual(android["hills"]["source"], "google_play")
+        self.assertEqual(android["hills"]["package_id"], "com.mountains.hills")
+        self.assertEqual(android["capyplayer"]["status"], "updated")
+
+    def test_refresh_store_versions_combines_ios_and_android(self):
+        db = make_db()
+        now = 1_800_000_000
+        ios_calls, gp_calls = [], []
+
+        async def ios_fetch(app_id):
+            ios_calls.append(app_id)
+            return {"6443975850": "6.4.1", "6747369377": "10.0.25",
+                    "6801583759": "1.2", "6502967807": "1.0.18"}[app_id]
+
+        async def gp_fetch(package_id):
+            gp_calls.append(package_id)
+            return {"com.mountains.hills": "1.13.0", "com.hush.yamby": "2.0.5.5",
+                    "com.feifeiduck.capyplayer": "1.2.1"}[package_id]
+
+        out = asyncio.run(ka.refresh_store_versions(
+            db, force=True, now=now, app_store_fetcher=ios_fetch,
+            google_play_fetcher=gp_fetch))
+        results = {item["key"]: item for item in out["results"]}
+        self.assertEqual(len(ios_calls), 4)
+        self.assertEqual(len(gp_calls), 3)
+        self.assertEqual(results["eplayerx"]["source"], "app_store")
+        self.assertEqual(results["hills"]["source"], "google_play")
+        self.assertEqual(results["eplayerx"]["status"], "updated")
+        self.assertEqual(results["hills"]["status"], "updated")
+        self.assertEqual(results["yamby"]["status"], "behind")
+        self.assertEqual(results["capyplayer"]["status"], "updated")
+        self.assertEqual(out["summary"]["interval_days"], 15)
+        self.assertEqual(len(out["summary"]["items"]), 7)
+
+
+class VersionModeTests(unittest.TestCase):
+    def _fetcher(self, versions):
+        async def fetch(app_id):
+            return versions[app_id]
+        return fetch
+
+    def _versions(self, **overrides):
+        versions = {
+            "6443975850": "6.4.1",
+            "6747369377": "10.0.24",
+            "6801583759": "1.2",
+            "6502967807": "1.0.18",
+        }
+        for key, value in overrides.items():
+            versions[ka.APP_STORE_IOS_IDS[key]] = value
+        return versions
+
+    def test_replace_ua_version_preserves_client_format(self):
+        cases = [
+            ("senplayer", "SenPlayer/6.4.1", "6.5.0", "SenPlayer/6.5.0"),
+            ("eplayerx", "EPlayerX/10.0.24 (iPhone;iOS 27.3; Apple)", "10.1.0",
+             "EPlayerX/10.1.0 (iPhone;iOS 27.3; Apple)"),
+            ("rex", "Rex-Standard/1.2", "1.3", "Rex-Standard/1.3"),
+            ("lenna", "Lenna/1.0.18", "1.0.19", "Lenna/1.0.19"),
+        ]
+        for key, ua, version, expected in cases:
+            self.assertEqual(ka.template_ua_for_version(key, version, "iPhone", ua), expected)
+        self.assertEqual(ka.replace_ua_version("Forward-Standard/1.3.18", "1.4.0", "1.3.18"),
+                         "Forward-Standard/1.4.0")
+        self.assertEqual(ka.normalize_version_mode("follow"), "follow")
+        self.assertEqual(ka.normalize_version_mode("custom"), "custom")
+        self.assertEqual(ka.normalize_version_mode("weird", "follow"), "follow")
+
+    def test_new_template_account_defaults_follow_and_custom_override(self):
+        db = make_db()
+        follow = account_row(db)
+        self.assertEqual(follow["version_mode"], "follow")
+        self.assertEqual(follow["version"], "6.4.1")
+        self.assertEqual(follow["ua"], "SenPlayer/6.4.1")
+        custom = account_row(db, name="自定义版本", version_mode="custom", version="6.2.0")
+        self.assertEqual(custom["version_mode"], "custom")
+        self.assertEqual(custom["version"], "6.2.0")
+        self.assertEqual(custom["ua"], "SenPlayer/6.2.0")
+        self.assertEqual(custom["device_id"], custom["device_id"])
+        self.assertEqual({a["id"]: a["version_mode"] for a in ka.list_accounts(db)}[custom["id"]],
+                         "custom")
+
+    def test_old_database_migration_marks_existing_tasks_custom(self):
+        db = make_db()
+        old = account_row(db)
+        db.execute("ALTER TABLE emby_accounts DROP COLUMN version_mode")
+        db.commit()
+        ka.init_schema(db)
+        migrated = ka.get_account(db, old["id"])
+        self.assertEqual(migrated["version_mode"], "custom")
+        self.assertEqual(migrated["version"], "6.4.1")
+        fresh = account_row(db, name="迁移后新任务")
+        self.assertEqual(fresh["version_mode"], "follow")
+        self.assertEqual({a["id"]: a["version_mode"] for a in ka.list_accounts(db)}[old["id"]],
+                         "custom")
+
+    def test_follow_syncs_on_app_store_refresh_and_keeps_device_id(self):
+        db = make_db()
+        follow = account_row(db, name="追新任务", device_id="follow-device-0001")
+        custom = account_row(db, name="自定义任务", version_mode="custom",
+                             version="6.2.0", device_id="custom-device-0002")
+        eplayer = account_row(db, name="EPlayerX 追新", template_key="eplayerx",
+                              device_id="eplayer-device-0003")
+        self.assertEqual(eplayer["ua"], "EPlayerX/10.0.24 (iPhone;iOS 27.3; Apple)")
+        out = asyncio.run(ka.refresh_app_store_versions(
+            db, force=True, now=1_800_000_000,
+            fetcher=self._fetcher(self._versions(senplayer="6.5.0", eplayerx="10.1.0"))))
+        self.assertTrue(any(item["status"] == "updated" for item in out["results"]))
+        f = ka.get_account(db, follow["id"])
+        c = ka.get_account(db, custom["id"])
+        e = ka.get_account(db, eplayer["id"])
+        self.assertEqual((f["version"], f["ua"], f["device_id"]),
+                         ("6.5.0", "SenPlayer/6.5.0", "follow-device-0001"))
+        self.assertEqual((c["version"], c["ua"], c["device_id"]),
+                         ("6.2.0", "SenPlayer/6.2.0", "custom-device-0002"))
+        self.assertEqual((e["version"], e["ua"], e["device_id"]),
+                         ("10.1.0", "EPlayerX/10.1.0 (iPhone;iOS 27.3; Apple)",
+                          "eplayer-device-0003"))
+        # 商店回退版本或请求失败时，不降级追新任务，也不动自定义任务。
+        asyncio.run(ka.refresh_app_store_versions(
+            db, force=True, now=1_800_000_100,
+            fetcher=self._fetcher(self._versions(senplayer="6.3.0", eplayerx="9.9.9"))))
+        self.assertEqual(ka.get_account(db, follow["id"])["version"], "6.5.0")
+        self.assertEqual(ka.get_account(db, custom["id"])["version"], "6.2.0")
+
+    def test_save_and_delete_template_sync_follow_accounts_only(self):
+        db = make_db()
+        ka.save_template(db, {"key": "mysen", "name": "我的 Sen", "client": "SenPlayer",
+                              "version": "3.0.0", "device": "iPhone", "ua": "SenPlayer/3.0.0"})
+        follow = account_row(db, name="模板追新", template_key="mysen",
+                             device_id="tpl-follow-0001")
+        custom = account_row(db, name="模板自定义", template_key="mysen",
+                             version_mode="custom", version="3.0.0",
+                             device_id="tpl-custom-0002")
+        self.assertEqual(follow["version_mode"], "follow")
+        self.assertEqual(follow["version"], "3.0.0")
+        ka.save_template(db, {"key": "mysen", "name": "我的 Sen", "client": "SenPlayer",
+                              "version": "3.1.0", "device": "iPhone", "ua": "SenPlayer/3.1.0"})
+        f = ka.get_account(db, follow["id"])
+        c = ka.get_account(db, custom["id"])
+        self.assertEqual((f["version"], f["ua"], f["device_id"]),
+                         ("3.1.0", "SenPlayer/3.1.0", "tpl-follow-0001"))
+        self.assertEqual((c["version"], c["ua"], c["device_id"]),
+                         ("3.0.0", "SenPlayer/3.0.0", "tpl-custom-0002"))
+        ka.delete_template(db, "mysen")
+        f = ka.get_account(db, follow["id"])
+        c = ka.get_account(db, custom["id"])
+        self.assertEqual((f["template_key"], f["version_mode"], f["version"]),
+                         ("", "custom", "3.1.0"))
+        self.assertEqual((c["template_key"], c["version_mode"], c["version"]),
+                         ("", "custom", "3.0.0"))
+
+    def test_update_account_switches_version_mode_without_breaking_ua(self):
+        db = make_db()
+        acc = account_row(db, device_id="switch-device-0001")
+        acc = ka.update_account(db, acc["id"], {"version_mode": "custom", "version": "6.2.0"})
+        self.assertEqual((acc["version_mode"], acc["version"], acc["ua"]),
+                         ("custom", "6.2.0", "SenPlayer/6.2.0"))
+        acc = ka.update_account(db, acc["id"], {"version_mode": "follow"})
+        self.assertEqual((acc["version_mode"], acc["version"], acc["ua"]),
+                         ("follow", "6.4.1", "SenPlayer/6.4.1"))
+        self.assertEqual(acc["device_id"], "switch-device-0001")
+        acc = ka.update_account(db, acc["id"], {"template_key": "eplayerx", "version_mode": "custom",
+                                                "version": "10.0.30"})
+        self.assertEqual((acc["template_key"], acc["client"], acc["version"], acc["ua"]),
+                         ("eplayerx", "EPlayerX", "10.0.30",
+                          "EPlayerX/10.0.30 (iPhone;iOS 27.3; Apple)"))
+        acc = ka.update_account(db, acc["id"], {"template_key": "", "version_mode": "follow"})
+        self.assertEqual((acc["template_key"], acc["version_mode"]), ("", "custom"))
+
+    def test_no_template_account_is_forced_custom(self):
+        db = make_db()
+        acc = ka.create_account(db, {
+            "name": "无模板", "base_url": "https://emby.example.com",
+            "template_key": "", "version_mode": "follow",
+            "client": "SenPlayer", "version": "6.0.0", "device": "iPhone",
+            "ua": "SenPlayer/6.0.0", "device_id": "notpl-device-0001"})
+        self.assertEqual(acc["version_mode"], "custom")
+        acc = ka.update_account(db, acc["id"], {"version_mode": "follow"})
+        self.assertEqual(acc["version_mode"], "custom")
+        self.assertEqual(acc["version"], "6.0.0")
+
+    def test_custom_hills_template_key_uses_device_android_lock(self):
+        db = make_db()
+        ka.save_template(db, {"key": "myhills", "name": "我的 Hills", "client": "Hills",
+                              "version": "1.11.0", "device": "PD2608",
+                              "ua": "Hills/1.11.0 (android; 17)"})
+        acc = account_row(db, name="自定义 Hills", template_key="myhills", device="PD2217",
+                          device_id="myhills-device-0001")
+        self.assertEqual((acc["version_mode"], acc["ua"]),
+                         ("follow", "Hills/1.11.0 (android; 15)"))
+        ka.save_template(db, {"key": "myhills", "name": "我的 Hills", "client": "Hills",
+                              "version": "1.12.0", "device": "PD2608",
+                              "ua": "Hills/1.12.0 (android; 17)"})
+        synced = ka.get_account(db, acc["id"])
+        self.assertEqual(synced["ua"], "Hills/1.12.0 (android; 15)")
+
+    def test_hills_follow_sync_keeps_device_android_lock(self):
+        db = make_db()
+        acc = account_row(db, name="iQOO 10", template_key="hills", device="PD2217",
+                          device_id="hills-device-0001")
+        self.assertEqual(acc["ua"], "Hills/1.11.0 (android; 15)")
+        ka.save_template(db, {"key": "hills", "name": "Hills", "client": "Hills",
+                              "version": "1.12.0", "device": "PD2608",
+                              "ua": "Hills/1.12.0 (android; 17)"})
+        synced = ka.get_account(db, acc["id"])
+        self.assertEqual(synced["version"], "1.12.0")
+        self.assertEqual(synced["ua"], "Hills/1.12.0 (android; 15)")
+        self.assertEqual((synced["device"], synced["device_id"]), ("PD2217", "hills-device-0001"))
 
 
 class RhythmTests(unittest.TestCase):
@@ -2262,6 +2748,36 @@ class RunTests(unittest.IsolatedAsyncioTestCase):
                                                  2 * 1024 * 1024), 1024 * 1024)
         self.assertEqual(ka.minimum_stream_bytes(60, 0, 0), 1024 * 1024)
 
+    async def test_playing_accepts_any_successful_http_status(self):
+        self.fake = FakeEmby(playing_status=202)
+        account = account_row(self.db, duration_mode="range", dur_min_sec=60,
+                              dur_max_sec=60, stream_cap_mb=1024)
+        result = await self._run(account)
+        self.assertTrue(result["ok"], result)
+        started = next(step for step in result["steps"] if step["name"] == "开始观看")
+        self.assertTrue(started["ok"])
+        self.assertIn("HTTP 202", started["detail"])
+
+    async def test_all_failed_heartbeats_report_established_session_and_http_status(self):
+        for status in (401, 500):
+            with self.subTest(status=status):
+                self.fake = FakeEmby(progress_status=status)
+                account = account_row(self.db, name="心跳失败-%s" % status,
+                                      duration_mode="range", dur_min_sec=60,
+                                      dur_max_sec=60, stream_cap_mb=1024)
+                with patch.object(ka, "HEARTBEAT_SEC", 1), \
+                     patch.object(ka, "_monotonic", side_effect=[50.0, 70.4]):
+                    result = await self._run(account)
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["reason"], "heartbeat_failed")
+                self.assertEqual(result["observed_sec"], 20)
+                self.assertEqual(result["play_sec"], 0)
+                self.assertIn("运行约 %ss" % result["observed_sec"], result["msg"])
+                self.assertIn("播放会话已建立", result["msg"])
+                self.assertIn("运行约", result["msg"])
+                heartbeat = next(step for step in result["steps"] if step["name"] == "本次观看结束")
+                self.assertIn("首次失败 HTTP %s" % status, heartbeat["detail"])
+
     async def test_expired_token_relogin(self):
         account = account_row(self.db)
         self.db.execute("UPDATE emby_accounts SET access_token='old-token', user_id='u1' WHERE id=?",
@@ -2663,3 +3179,326 @@ class EmbyAiSuggestionTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FakeJellyfin(FakeEmby):
+    """现代 Jellyfin（10.9+/12）假站点：根路径、Bearer 风格鉴权、无 /emby 前缀。"""
+
+    def __init__(self, *args, unplayable_items=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        # 真实 Jellyfin 片库里可能有没有 MediaSources 的孤立条目：PlaybackInfo 返回
+        # MediaSources=[] + ErrorCode，取流端点拿不到媒体源时抛异常 → HTTP 400。
+        self.unplayable_items = set(unplayable_items or ())
+
+    def _playback_source_ids(self, item_id: str):
+        if item_id in self.unplayable_items:
+            return set()
+        return {str(x.get("Id") or "") for x in self.media_sources if x.get("Id")}
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        self.request_urls.append(str(request.url))
+        self.requests.append((request.method, path, request.url.query.decode()))
+        self.request_headers.append(dict(request.headers))
+        if request.content:
+            self.bodies.append((path, request.content.decode(errors="replace")))
+        if path.startswith("/emby"):
+            return httpx.Response(404, json={"path": path})
+        if path == "/System/Info/Public":
+            return httpx.Response(200, json={"ProductName": "Jellyfin", "Version": "10.11.0"})
+        if path in ("/Users",):
+            return httpx.Response(200, json=[{"Id": "u1", "Name": "test"}])
+        if path in ("/Users/Me", "/Users/u1"):
+            return httpx.Response(200, json={"Id": "u1", "Name": "test"}) \
+                if self.cached_token_valid else httpx.Response(401)
+        if path == "/Users/AuthenticateByName":
+            if not self.login_ok:
+                return httpx.Response(401, json={"error": "bad"})
+            return httpx.Response(200, json={"AccessToken": "tok-new", "User": {"Id": "u1"}})
+        if path == "/Items":
+            params = request.url.params
+            if params.get("SearchTerm") is not None:
+                term = params.get("SearchTerm") or ""
+                found = [x for x in list(self.search_items) + list(self.series_items)
+                         if term.lower() in str(x.get("Name") or "").lower()]
+                return httpx.Response(200, json={"Items": found, "TotalRecordCount": len(found)})
+            if params.get("Filters"):
+                filter_name = params.get("Filters") or ""
+                rows = self.history_items or list(self.items) + list(self.series_items)
+                found = []
+                for item in rows:
+                    user_data = item.get("UserData") or {}
+                    played = bool(user_data.get("Played"))
+                    position = int(user_data.get("PlaybackPositionTicks") or 0)
+                    if filter_name == "IsPlayed" and played:
+                        found.append(item)
+                    elif filter_name == "IsResumable" and not played and position > 0:
+                        found.append(item)
+                found.sort(key=lambda item: str((item.get("UserData") or {}).get("LastPlayedDate") or ""),
+                           reverse=True)
+                return httpx.Response(200, json={"Items": found, "TotalRecordCount": len(found)})
+            if params.get("ParentId"):
+                parent = params.get("ParentId") or ""
+                found = [x for x in self.series_items
+                         if str(x.get("SeriesId") or "") == parent]
+                try:
+                    start = max(0, int(params.get("StartIndex") or 0))
+                    limit = max(1, int(params.get("Limit") or len(found) or 1))
+                except (TypeError, ValueError):
+                    start, limit = 0, len(found) or 1
+                return httpx.Response(200, json={"Items": found[start:start + limit],
+                                                 "TotalRecordCount": len(found)})
+            return httpx.Response(200, json={"Items": self.items,
+                                             "TotalRecordCount": len(self.items)})
+        if path.endswith("/PlaybackInfo"):
+            m_item = re.match(r"^/Items/([^/]+)/PlaybackInfo$", path)
+            item_id = m_item.group(1) if m_item else ""
+            if item_id in self.unplayable_items:
+                return httpx.Response(200, json={
+                    "MediaSources": [], "ErrorCode": "NoCompatibleStream"})
+            return httpx.Response(200, json={
+                "PlaySessionId": self.play_session,
+                "MediaSources": self.media_sources})
+        if "/Images/Primary" in path:
+            return httpx.Response(200, content=b"\xff\xd8\xff\xe0fake",
+                                  headers={"Content-Type": "image/jpeg"})
+        m_stream = re.match(r"^/Videos/([^/]+)/stream(?:\.[^/]+)?$", path)
+        if m_stream:
+            stream_item = m_stream.group(1)
+            ms_param = request.url.params.get("MediaSourceId") or ""
+            valid_ids = self._playback_source_ids(stream_item)
+            # 对齐真实 Jellyfin StreamingHelpers：MediaSourceId 不匹配任何媒体源，
+            # 或条目本身没有媒体源时，端点不会返回视频，而是 400。
+            if not valid_ids or ms_param not in valid_ids:
+                return httpx.Response(400, json={"Message": "mediaSource not found"})
+            if self.stream_status not in (200, 206):
+                return httpx.Response(self.stream_status)
+            return httpx.Response(206, content=self.content,
+                                  headers={"Content-Range": "bytes 0-1/999"})
+        if path in ("/Sessions/Playing", "/Sessions/Playing/Progress", "/Sessions/Playing/Stopped",
+                    "/Sessions/Capabilities/Full"):
+            return httpx.Response(204)
+        match = re.match(r"^/Items/([^/]+)$", path)
+        if match:
+            item_id = match.group(1)
+            for item in list(self.items) + list(self.search_items) + list(self.series_items):
+                if str(item.get("Id") or "") == item_id:
+                    return httpx.Response(200, json=item)
+            return httpx.Response(404, json={"path": path})
+        if re.match(r"^/UserPlayedItems/[^/]+$", path):
+            return httpx.Response(204)
+        if re.match(r"^/UserItems/[^/]+/UserData$", path):
+            return httpx.Response(204)
+        return httpx.Response(404, json={"path": path})
+
+
+class JellyfinProtocolTests(unittest.TestCase):
+    def test_default_emby_and_protocol_round_trip(self):
+        db = make_db()
+        legacy = account_row(db)
+        self.assertEqual(legacy["protocol"], "emby")
+        jf = account_row(db, name="Jellyfin", protocol="jellyfin")
+        self.assertEqual(jf["protocol"], "jellyfin")
+        updated = ka.update_account(db, jf["id"], {"protocol": "emby"})
+        self.assertEqual(updated["protocol"], "emby")
+        jf2 = ka.update_account(db, jf["id"], {"protocol": "jellyfin"})
+        self.assertEqual(jf2["protocol"], "jellyfin")
+
+    def test_legacy_table_gets_protocol_column(self):
+        db = make_db()
+        account = account_row(db)
+        db.execute("ALTER TABLE emby_accounts DROP COLUMN protocol")
+        db.commit()
+        ka.init_schema(db)
+        cols = [row[1] for row in db.execute("PRAGMA table_info(emby_accounts)")]
+        self.assertIn("protocol", cols)
+        self.assertEqual(ka.get_account(db, account["id"])["protocol"], "emby")
+
+    def test_jellyfin_request_contract(self):
+        profile = {"client": "SenPlayer", "version": "6.4.1", "device": "iPhone",
+                   "device_id": "abc12345", "ua": "SenPlayer/6.4.1", "protocol": "jellyfin"}
+        headers = ka.build_headers(profile, "tok-1", "u1")
+        self.assertEqual(headers["Authorization"],
+                         'MediaBrowser Token="tok-1", Client="SenPlayer", Device="iPhone", DeviceId="abc12345", Version="6.4.1"')
+        for forbidden in ("X-Emby-Authorization", "X-Emby-Token", "Emby UserId"):
+            self.assertNotIn(forbidden, headers)
+        url = ka._with_key("https://jf.example.com/Items?userId=u1", "tok-1", "jellyfin")
+        self.assertEqual(url, "https://jf.example.com/Items?userId=u1&api_key=tok-1")
+        self.assertNotIn("X-Emby-Token", url)
+        self.assertEqual(ka._items_url("jellyfin", "https://jf.example.com", "u1", "tok-1"),
+                         "https://jf.example.com/Items?userId=u1&api_key=tok-1")
+        self.assertEqual(ka._played_items_url("jellyfin", "https://jf.example.com", "u1", "i1", "tok-1"),
+                         "https://jf.example.com/UserPlayedItems/i1?userId=u1&api_key=tok-1")
+        self.assertEqual(ka._userdata_url("jellyfin", "https://jf.example.com", "u1", "i1", "tok-1"),
+                         "https://jf.example.com/UserItems/i1/UserData?userId=u1&api_key=tok-1")
+        self.assertEqual(ka.session_url(
+            "https://jf.example.com", "/Sessions/Playing", profile, "tok-1", "u1"),
+            "https://jf.example.com/Sessions/Playing")
+        variants = ka._stream_variants("i1", "mp4", "jellyfin")
+        self.assertEqual(variants, ["/Videos/i1/stream.mp4", "/Videos/i1/stream"])
+        self.assertFalse(any("original" in x for x in variants))
+
+
+class JellyfinRunTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.db = make_db()
+        self.fake = FakeJellyfin()
+
+    async def _run(self, account, **kwargs):
+        kwargs.setdefault("probe", False)
+        with patch.object(ka.httpx, "AsyncClient", self.fake.factory), \
+             patch.object(ka, "HEARTBEAT_SEC", 0.01), \
+             patch.object(ka, "STOP_DISCONNECT_DELAY_SEC", 0), \
+             patch.object(ka, "CLEAN_DELAY_SEC", 0), \
+             patch.object(ka, "SEGMENT_MB", 1), \
+             patch.object(ka, "STALL_RANGE", (0, 0)):
+            return await ka.run_keepalive(self.db, account, key="test", **kwargs)
+
+    async def test_clean_watch_uses_root_jellyfin_endpoints(self):
+        account = account_row(self.db, protocol="jellyfin", ending_action="clean")
+        result = await self._run(account)
+        self.assertTrue(result["ok"], result)
+        self.assertIn("已清除观看记录", [s["name"] for s in result["steps"]])
+        paths = [p for _m, p, _q in self.fake.requests]
+        self.assertFalse(any(p.startswith("/emby") for p in paths), paths)
+        self.assertIn("/System/Info/Public", paths)
+        self.assertIn("/Users/AuthenticateByName", paths)
+        self.assertTrue(any(p == "/Items" for p in paths), paths)
+        self.assertIn("/Items/i1/PlaybackInfo", paths)
+        self.assertTrue(any(re.match(r"^/Videos/i1/stream(?:\.[^/]+)?$", p) for p in paths), paths)
+        self.assertIn("/Sessions/Playing", paths)
+        self.assertTrue(any(p == "/Sessions/Playing/Progress" for p in paths), paths)
+        self.assertIn("/Sessions/Playing/Stopped", paths)
+        self.assertIn("/UserItems/i1/UserData", paths)
+
+        items_queries = [q for _m, p, q in self.fake.requests if p == "/Items" and "Filters=" not in q
+                         and "ParentId=" not in q and "SearchTerm=" not in q]
+        self.assertTrue(items_queries)
+        for query in items_queries:
+            self.assertIn("userId=u1", query)
+            self.assertIn("api_key=tok-new", query)
+            self.assertNotIn("X-Emby-Token", query)
+            self.assertNotIn("RunTimeTicks", query)
+            self.assertNotIn("UserDataLastPlayedDate", query)
+            self.assertNotIn("SeriesId", query)
+
+        auth_headers = [h.get("authorization", "") for h in self.fake.request_headers]
+        self.assertTrue(any(x.startswith('MediaBrowser Token="tok-new"') for x in auth_headers))
+        for headers in self.fake.request_headers:
+            self.assertNotIn("x-emby-authorization", headers)
+            self.assertNotIn("x-emby-token", headers)
+
+        session_requests = [(m, p, q) for m, p, q in self.fake.requests
+                            if p in ("/Sessions/Playing", "/Sessions/Playing/Progress",
+                                     "/Sessions/Playing/Stopped")]
+        self.assertTrue(session_requests)
+        for _m, _p, query in session_requests:
+            self.assertEqual(query, "")
+        session_bodies = [json.loads(body) for path, body in self.fake.bodies
+                          if path.startswith("/Sessions/Playing")]
+        self.assertTrue(session_bodies)
+        for body in session_bodies:
+            self.assertNotIn("UserId", body)
+            self.assertNotIn("DeviceId", body)
+            self.assertNotIn("QueueableMediaTypes", body)
+        playback_bodies = [json.loads(body) for path, body in self.fake.bodies
+                           if path.endswith("/PlaybackInfo")]
+        self.assertTrue(playback_bodies)
+        for body in playback_bodies:
+            self.assertNotIn("DeviceId", body)
+            self.assertNotIn("MediaSources", body)
+
+    async def test_jellyfin_mark_played_endpoint(self):
+        account = account_row(self.db, protocol="jellyfin", ending_action="mark")
+        result = await self._run(account)
+        self.assertTrue(result["ok"], result)
+        self.assertIn("已标记看完", [s["name"] for s in result["steps"]])
+        paths = [p for _m, p, _q in self.fake.requests]
+        self.assertIn("/UserPlayedItems/i1", paths)
+        self.assertNotIn("/UserItems/i1/UserData", paths)
+        self.assertFalse(any(p.startswith("/emby") for p in paths), paths)
+        played_requests = [(m, p, q) for m, p, q in self.fake.requests
+                           if p == "/UserPlayedItems/i1"]
+        self.assertTrue(played_requests)
+        self.assertIn("userId=u1", played_requests[0][2])
+        self.assertIn("api_key=tok-new", played_requests[0][2])
+        self.assertNotIn("X-Emby-Token", played_requests[0][2])
+
+    async def test_jellyfin_search_and_next_episode(self):
+        self.fake = FakeJellyfin(search_items=[], series_items=[
+            {"Id": "s1", "Name": "示例长剧", "Type": "Series"},
+            {"Id": "e1", "Name": "第一集", "Type": "Episode", "SeriesId": "s1",
+             "SeriesName": "示例长剧", "ParentIndexNumber": 1, "IndexNumber": 1,
+             "RunTimeTicks": 40 * 60 * 10000000, "ProductionYear": 2025,
+             "UserData": {"Played": False}},
+        ])
+        account = account_row(self.db, protocol="jellyfin", watch_mode="series",
+                              watch_series_id="s1", watch_series_name="示例长剧")
+        with patch.object(ka.httpx, "AsyncClient", self.fake.factory):
+            data = await ka.search_items(self.db, account, "示例长剧")
+            nxt = await ka.refresh_next_episode_label(self.db, account)
+        self.assertEqual([x["id"] for x in data["items"]], ["e1"])
+        self.assertTrue(nxt["ok"], nxt)
+        self.assertEqual(nxt["episode_id"], "e1")
+        paths = [p for _m, p, _q in self.fake.requests]
+        self.assertFalse(any(p.startswith("/emby") for p in paths), paths)
+        search_queries = [q for m, p, q in self.fake.requests
+                          if p == "/Items" and "SearchTerm=" in q]
+        self.assertTrue(search_queries)
+        self.assertIn("userId=u1", search_queries[0])
+        self.assertNotIn("UserDataLastPlayedDate", search_queries[0])
+
+    async def test_jellyfin_probe_stream_is_read_only(self):
+        account = account_row(self.db, protocol="jellyfin")
+        future = int(time.time()) + 7 * 86400
+        self.db.execute("UPDATE emby_accounts SET next_run_at=?, retry_at=?, last_run_at=?, "
+                        "last_result='success', last_detail='原排期详情', fail_count=2, "
+                        "circuit_until=0 WHERE id=?",
+                        (future, 0, future - 3600, account["id"]))
+        self.db.commit()
+        account = ka.get_account(self.db, account["id"])
+        before = dict(self.db.execute("SELECT * FROM emby_accounts WHERE id=?", (account["id"],)).fetchone())
+        jobs = self.db.execute("SELECT COUNT(*) FROM emby_jobs WHERE account_id=?", (account["id"],)).fetchone()[0]
+        runs = self.db.execute("SELECT COUNT(*) FROM emby_runs WHERE account_id=?", (account["id"],)).fetchone()[0]
+        with patch.object(ka.httpx, "AsyncClient", self.fake.factory):
+            result = await ka.probe_stream_domains(self.db, account)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["server_domain"], "emby.example.com")
+        after = dict(self.db.execute("SELECT * FROM emby_accounts WHERE id=?", (account["id"],)).fetchone())
+        self.assertEqual(after, before)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM emby_jobs WHERE account_id=?", (account["id"],)).fetchone()[0], jobs)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM emby_runs WHERE account_id=?", (account["id"],)).fetchone()[0], runs)
+        paths = [p for _m, p, _q in self.fake.requests]
+        self.assertFalse(any(p.startswith("/emby") for p in paths), paths)
+        self.assertFalse(any("UserData" in p or "PlayedItems" in p for p in paths), paths)
+
+    async def test_jellyfin_probe_skips_item_without_media_sources(self):
+        self.fake = FakeJellyfin(
+            items=[{"Id": "bad", "Name": "无源条目", "RunTimeTicks": 1000},
+                   {"Id": "good", "Name": "可播影片", "RunTimeTicks": 1000}],
+            media_sources=[{"Id": "ms1", "Name": "1080p", "Container": "mp4",
+                            "Size": 10 * 1024 * 1024,
+                            "MediaStreams": [{"Type": "Video", "BitRate": 2000000}]}],
+            unplayable_items={"bad"})
+        account = account_row(self.db, protocol="jellyfin")
+        with patch.object(ka.httpx, "AsyncClient", self.fake.factory):
+            result = await ka.probe_stream_domains(self.db, account)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["item"], "可播影片")
+        self.assertEqual(result["stream_path"], "/Videos/good/stream.mp4")
+        stream_queries = [q for _m, p, q in self.fake.requests
+                          if p.startswith("/Videos/")]
+        self.assertTrue(stream_queries)
+        self.assertTrue(all("MediaSourceId=ms1" in q for q in stream_queries), stream_queries)
+
+    async def test_jellyfin_probe_reports_empty_media_sources(self):
+        self.fake = FakeJellyfin(items=[{"Id": "bad", "Name": "无源条目"}],
+                                 unplayable_items={"bad"})
+        account = account_row(self.db, protocol="jellyfin")
+        with patch.object(ka.httpx, "AsyncClient", self.fake.factory):
+            with self.assertRaises(ValueError) as ctx:
+                await ka.probe_stream_domains(self.db, account)
+        msg = str(ctx.exception)
+        self.assertIn("无可用媒体源", msg)
+        self.assertIn("NoCompatibleStream", msg)
+        self.assertFalse(any(p.startswith("/Videos/") for _m, p, _q in self.fake.requests))
